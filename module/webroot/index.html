@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Account Hub</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="wrap">
+  <header class="head">
+    <img src="assets/logo.svg" alt="" class="logo">
+    <div>
+      <h1>Account Hub</h1>
+      <p class="sub" id="sub-line">账号分发中心</p>
+    </div>
+  </header>
+
+  <!-- ============ 领取页 ============ -->
+  <section id="view-claim" class="card">
+    <div id="claim-form">
+      <label class="lab" for="invite-input">邀请码</label>
+      <input id="invite-input" class="inp mono" type="text" autocomplete="off"
+             autocapitalize="characters" spellcheck="false" placeholder="AH-XXXX-XXXX" maxlength="16">
+      <button id="btn-claim" class="btn primary">领取账号</button>
+      <p class="hint">每个邀请码只能领取一次。领取结果会保存到本机，截图或抄录后妥善保管。</p>
+    </div>
+
+    <div id="claim-result" class="hide">
+      <div class="ok-badge">✔ 领取成功</div>
+      <div class="acct">
+        <div class="row"><span class="k">账号</span><span class="v mono" id="r-user"></span>
+          <button class="mini" data-copy="r-user">复制</button></div>
+        <div class="row"><span class="k">密码</span><span class="v mono" id="r-pass"></span>
+          <button class="mini" data-copy="r-pass">复制</button></div>
+        <div class="row"><span class="k">编号</span><span class="v mono" id="r-claim"></span></div>
+        <div class="row"><span class="k">时间</span><span class="v" id="r-time"></span></div>
+      </div>
+      <p class="hint warn">已存到本机（页面右上角可随时查看）。建议立即改绑安全信息。</p>
+      <button id="btn-claim-again" class="btn ghost">再领一个（新邀请码）</button>
+    </div>
+
+    <div id="claim-error" class="err hide"></div>
+  </section>
+
+  <!-- ============ 已保存（本机记录） ============ -->
+  <section class="card">
+    <h2>本机记录 <button id="btn-clear-local" class="mini danger">清空</button></h2>
+    <div id="local-list"><p class="hint">暂无记录</p></div>
+  </section>
+
+  <!-- ============ 设置 ============ -->
+  <section class="card">
+    <h2>设置</h2>
+    <label class="lab" for="cfg-api">API 地址</label>
+    <input id="cfg-api" class="inp mono" type="url" placeholder="https://account-hub.example.workers.dev">
+    <label class="lab" for="cfg-pubkey">服务端公钥（hex，用于验证签名）</label>
+    <input id="cfg-pubkey" class="inp mono" type="text" placeholder="64 字节 Ed25519 公钥 hex" maxlength="128">
+    <button id="btn-save-cfg" class="btn">保存设置</button>
+    <p class="hint" id="cfg-status"></p>
+  </section>
+
+  <footer class="foot">Account Hub v0.2 · <span id="conn-status">未连接</span></footer>
+</main>
+
+<!-- 复制成功提示 -->
+<div id="toast" class="toast hide"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

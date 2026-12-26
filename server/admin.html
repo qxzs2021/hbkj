@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Account Hub 管理台</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --text:#1a1c1e; --t2:#5f6368; --line:#e4e6ea;
+    --accent:#2456d6; --ok:#1a7f37; --err:#c5221f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#131518; --card:#1d2023; --text:#e6e8ea; --t2:#9aa0a6; --line:#2c2f33;
+      --accent:#7ea4ff; --ok:#6fd18a; --err:#ff8a80; }
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); font:14px/1.55 system-ui,sans-serif; }
+  .wrap { max-width:720px; margin:0 auto; padding:20px 16px 60px; }
+  h1 { font-size:20px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px;
+    padding:16px; margin-bottom:14px; }
+  .card h2 { font-size:15px; margin-bottom:10px; }
+  label { display:block; font-size:13px; color:var(--t2); margin:8px 0 4px; }
+  input, textarea { width:100%; padding:10px 12px; font-size:14px; color:var(--text);
+    background:var(--bg); border:1px solid var(--line); border-radius:8px; outline:none; }
+  textarea { min-height:110px; font-family:ui-monospace,monospace; }
+  input:focus, textarea:focus { border-color:var(--accent); }
+  button { margin-top:10px; padding:10px 18px; font-size:14px; font-weight:600;
+    color:#fff; background:var(--accent); border:none; border-radius:8px; cursor:pointer; }
+  button.ghost { color:var(--text); background:transparent; border:1px solid var(--line); }
+  button.danger { background:var(--err); }
+  .hint { font-size:12.5px; color:var(--t2); margin-top:8px; }
+  pre { background:var(--bg); border:1px solid var(--line); border-radius:8px;
+    padding:10px 12px; font-size:12.5px; overflow:auto; max-height:340px;
+    font-family:ui-monospace,monospace; white-space:pre-wrap; word-break:break-all; }
+  .ok { color:var(--ok); } .bad { color:var(--err); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Account Hub 管理台</h1>
+
+  <div class="card">
+    <h2>连接</h2>
+    <label>API 地址</label>
+    <input id="api" placeholder="https://account-hub.example.workers.dev">
+    <label>管理令牌 ADMIN_TOKEN</label>
+    <input id="token" type="password">
+    <button onclick="ping()">连接并查看状态</button>
+    <span class="hint">两项会保存在浏览器 localStorage。API 需与 wrangler.toml 里配置一致。</span>
+    <pre id="status-out" class="hint">未连接</pre>
+  </div>
+
+  <div class="card">
+    <h2>导入账号</h2>
+    <textarea id="accounts" placeholder="每行一个，账号----密码
+user01----pass01
+user02----pass02"></textarea>
+    <button onclick="importAccounts()">批量导入</button>
+    <pre id="import-out" class="hint">支持 ---- 或空格分隔；重复用户名自动跳过</pre>
+  </div>
+
+  <div class="card">
+    <h2>生成邀请码</h2>
+    <div class="grid">
+      <div><label>数量</label><input id="inv-count" type="number" value="10" min="1" max="1000"></div>
+      <div><label>有效期（小时，0=永久）</label><input id="inv-ttl" type="number" value="72" min="0"></div>
+    </div>
+    <button onclick="genInvites()">生成（只显示一次，立刻复制保存）</button>
+    <button class="ghost" onclick="copyInvites()">复制全部</button>
+    <pre id="inv-out" class="hint"></pre>
+  </div>
+
+  <div class="card">
+    <h2>禁用邀请码</h2>
+    <input id="dis-code" placeholder="AH-XXXX-XXXX">
+    <button class="danger" onclick="disableInvite()">禁用</button>
+    <pre id="dis-out" class="hint">仅未使用的邀请码可禁用</pre>
+  </div>
+
+  <div class="card">
+    <h2>库存 / 领取记录 / 备份</h2>
+    <button class="ghost" onclick="inventory()">库存统计</button>
+    <button class="ghost" onclick="records()">最近领取</button>
+    <button onclick="doBackup()">立即备份到 GitHub</button>
+    <pre id="misc-out" class="hint"></pre>
+  </div>
+</div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+$('api').value = localStorage.getItem('ah.admin.api') || '';
+$('token').value = localStorage.getItem('ah.admin.token') || '';
+let lastCodes = [];
+
+function base() {
+  const api = $('api').value.trim().replace(/\/+$/, '');
+  const token = $('token').value.trim();
+  localStorage.setItem('ah.admin.api', api);
+  localStorage.setItem('ah.admin.token', token);
+  if (!api) throw new Error('先填 API 地址');
+  if (!token) throw new Error('先填管理令牌');
+  return api;
+}
+async function call(path, body) {
+  const r = await fetch(base() + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-admin-token': $('token').value.trim() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return r.json();
+}
+const out = (id, obj) => { $(id).textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2); };
+
+async function ping() {
+  try {
+    const st = await call('/api/admin/inventory');
+    out('status-out', st.success ? st : ('连接失败: ' + JSON.stringify(st)));
+  } catch (e) { out('status-out', '错误: ' + e.message); }
+}
+async function importAccounts() {
+  const accounts = $('accounts').value.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+    const m = l.split(/----|\s+/);
+    return { username: m[0] || '', password: m.slice(1).join('----') || m[1] || '' };
+  });
+  try { out('import-out', await call('/api/admin/import', { accounts })); }
+  catch (e) { out('import-out', '错误: ' + e.message); }
+}
+async function genInvites() {
+  try {
+    const r = await call('/api/admin/invites', {
+      count: parseInt($('inv-count').value, 10) || 1,
+      ttl_hours: parseInt($('inv-ttl').value, 10) || 0,
+    });
+    lastCodes = r.codes || [];
+    out('inv-out', r.success ? '已生成 ' + r.count + ' 个（关闭页面后无法再看到，先复制！）:\n' + r.codes.join('\n') : r);
+  } catch (e) { out('inv-out', '错误: ' + e.message); }
+}
+function copyInvites() {
+  if (!lastCodes.length) return;
+  navigator.clipboard.writeText(lastCodes.join('\n'))
+    .then(() => out('inv-out', '已复制 ' + lastCodes.length + ' 个邀请码'))
+    .catch(() => out('inv-out', '复制失败，请手动全选复制'));
+}
+async function disableInvite() {
+  try { out('dis-out', await call('/api/admin/disable-invite', { invite_code: $('dis-code').value.trim() })); }
+  catch (e) { out('dis-out', '错误: ' + e.message); }
+}
+async function inventory() {
+  try { out('misc-out', await call('/api/admin/inventory')); } catch (e) { out('misc-out', '错误: ' + e.message); }
+}
+async function records() {
+  try { out('misc-out', await call('/api/admin/records?limit=50')); } catch (e) { out('misc-out', '错误: ' + e.message); }
+}
+async function doBackup() {
+  try { out('misc-out', await call('/api/admin/backup')); } catch (e) { out('misc-out', '错误: ' + e.message); }
+}
+</script>
+</body>
+</html>
