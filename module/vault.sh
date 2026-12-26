@@ -72,15 +72,10 @@ unseal_runtime() {
 case "${1:-}" in
     init)
         ensure_dirs
-        jv selftest >/dev/null 2>&1 || { log "selftest failed"; echo "res=err"; echo "err=Self-test failed"; exit 1; }
-        if ! is_authorized; then echo "res=err"; echo "err=Not authorized"; exit 1; fi
-        unseal_runtime || { log "Runtime unseal failed"; echo "res=err"; echo "err=Runtime unseal failed"; exit 1; }
-        log "Init complete"
-        echo "res=ok"
+        jv init || log "Init failed"
         ;;
     unseal)
-        if ! is_authorized; then echo "res=err"; echo "err=Not authorized"; exit 1; fi
-        unseal_runtime && echo "res=ok" || { echo "res=err"; echo "err=Unseal failed"; exit 1; }
+        jv init
         ;;
     status) jv status ;;
     selftest) jv selftest ;;

@@ -62,6 +62,7 @@ public class Main {
     static final String DEV_FILE = STATE_DIR + "/device.id";
     static final String VAULT_FILE = STATE_DIR + "/vault.dat";
     static final String DEVICE_KEY_FILE = STATE_DIR + "/device.key";
+    static final String MOD_DIR = "/data/adb/modules/campus_auto_login";
 
     static final String GUARD_SEED = "Hbk7!vAu1t#2026@Guard$Seed%9xQ2mZ";
     static final String RT_SEED_A = "hBk9";
@@ -84,6 +85,7 @@ public class Main {
                 case "state-clear": cmdStateClear(); break;
                 case "renew": cmdRenew(); break;
                 case "status": cmdStatus(); break;
+                case "init": cmdInit(); break;
                 case "creds": cmdCreds(); break;
                 case "runtime-unseal": cmdRuntimeUnseal(args[1], args[2]); break;
                 case "runtime-seal": cmdRuntimeSeal(args[1], args[2]); break;
@@ -283,6 +285,7 @@ public class Main {
         state.put("claim_id", claimId);
         byte[] vk = kvKey(loadOrCreateKd());
         writeFile(VAULT_FILE, aesGcmEncrypt(vk, state.toString().getBytes(StandardCharsets.UTF_8)), 600);
+        ensureRuntimeUnsealed();
         System.out.println("res=ok");
     }
 
@@ -377,6 +380,42 @@ public class Main {
         System.out.println("device=" + new String(deviceId(true), StandardCharsets.UTF_8));
         System.out.println("vault=" + (vaultExists ? "1" : "0"));
         System.out.println("exp=" + exp);
+        System.out.println("device_id=" + new String(deviceId(true), StandardCharsets.UTF_8));
+        System.out.println("pub=" + b64e(deviceKeyPair().getPublic().getEncoded()));
+        if (auth) ensureRuntimeUnsealed();
+    }
+
+    /** 单次 JVM 完成自检 + 授权校验 + 运行时解封（替代原 3 次 app_process 启动） */
+    static void cmdInit() throws Exception {
+        ensureStateDir();
+        byte[] sample = "hello-accounthub-vault".getBytes(StandardCharsets.UTF_8);
+        byte[] g = guardKey(), kd = loadOrCreateKd(), vk = kvKey(kd), rk = runtimeKey();
+        boolean ok = new String(aesGcmDecrypt(g, aesGcmEncrypt(g, sample)), StandardCharsets.UTF_8).equals("hello-accounthub-vault")
+                && new String(aesGcmDecrypt(vk, aesGcmEncrypt(vk, sample)), StandardCharsets.UTF_8).equals("hello-accounthub-vault")
+                && new String(aesGcmDecrypt(rk, aesGcmEncrypt(rk, sample)), StandardCharsets.UTF_8).equals("hello-accounthub-vault")
+                && kd.length == 32;
+        if (!ok) {
+            System.out.println("res=err");
+            System.out.println("err=Self-test failed");
+            return;
+        }
+        boolean auth = false;
+        if (new File(VAULT_FILE).exists()) {
+            try { auth = new org.json.JSONObject(loadStateText()).optBoolean("authorized", false); } catch (Throwable ignore) {}
+        }
+        if (!auth) {
+            System.out.println("res=err");
+            System.out.println("err=Not authorized");
+            return;
+        }
+        try {
+            ensureRuntimeUnsealed();
+        } catch (Throwable t) {
+            System.out.println("res=err");
+            System.out.println("err=Runtime unseal failed");
+            return;
+        }
+        System.out.println("res=ok");
     }
 
     static String displayAlias(String a) {
@@ -415,6 +454,29 @@ public class Main {
     }
 
     static void cmdRuntimeUnseal(String rtEncPath, String outDir) throws Exception {
+        unsealZip(rtEncPath, outDir, false);
+    }
+
+    /** 只在加密包更新或运行时缺失时解封（同进程内复用，零额外 JVM 启动） */
+    static void ensureRuntimeUnsealed() throws Exception {
+        String enc = MOD_DIR + "/webroot/rt.enc";
+        String dir = MOD_DIR + "/webroot/rt";
+        File src = new File(enc);
+        if (!src.exists()) return;
+        File stamp = new File(dir, ".ready");
+        if (stamp.exists() && stamp.lastModified() >= src.lastModified() && new File(dir, "index.html").exists()) return;
+        deleteTree(new File(dir));
+        unsealZip(enc, dir, true);
+    }
+
+    static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+        f.delete();
+    }
+
+    static void unsealZip(String rtEncPath, String outDir, boolean quiet) throws Exception {
         byte[] zipBytes = aesGcmDecrypt(runtimeKey(), readFile(rtEncPath));
         File dir = new File(outDir);
         if (!dir.exists()) dir.mkdirs();
@@ -439,8 +501,10 @@ public class Main {
                 count++;
             }
             writeFile(outDir + "/.ready", ("v=" + (System.currentTimeMillis() / 1000)).getBytes(StandardCharsets.UTF_8), 600);
-            System.out.println("res=ok");
-            System.out.println("files=" + count);
+            if (!quiet) {
+                System.out.println("res=ok");
+                System.out.println("files=" + count);
+            }
         }
     }
 
