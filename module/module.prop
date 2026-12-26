@@ -1,6 +1,6 @@
 id=accounthub
 name=Account Hub
-version=v0.2
-versionCode=2
+version=v0.2.1
+versionCode=3
 author=qxzs2021
 description=账号分发中心：向已授权成员分发账号密码。安装后从通知栏或 KernelSU 管理器打开 WebUI。

@@ -46,6 +46,15 @@ docs/      部署文档
 ```powershell
 node server/test/local-test.mjs          # 导入/发码/领取/幂等/断网恢复/过期/禁用/并发不超发/验签
 node server/test/webui-verify.test.mjs   # WebUI 端验签路径
+node server/test/e2e-claim-drill.mjs http://127.0.0.1:8787   # 真发 HTTP 跑全链路（先 npx wrangler dev）
+```
+
+## 日常运维
+
+```powershell
+# 批量导入 + 发码 + 库存告警（支持 账号----密码 / 账号|密码 / Tab 分隔，# 开头为注释）
+powershell -ExecutionPolicy Bypass -File tools/mint-codes.ps1 `
+  -BaseUrl https://account-hub.musy-hub.workers.dev -AdminToken <ADMIN_TOKEN> -Codes 5
 ```
 
 ## License

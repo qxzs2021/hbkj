@@ -89,7 +89,7 @@ user02----pass02"></textarea>
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
-$('api').value = localStorage.getItem('ah.admin.api') || '';
+$('api').value = localStorage.getItem('ah.admin.api') || 'https://account-hub.musy-hub.workers.dev';
 $('token').value = localStorage.getItem('ah.admin.token') || '';
 let lastCodes = [];
 

@@ -30,18 +30,18 @@ fi
 rm -f "$MODPATH/customize.sh" 2>/dev/null
 
 # ---------- 首次运行配置 ----------
-CONF="$MODPATH/config.json"
+# 写进 webroot/ 才能被 WebUI 用 fetch('config.json') 读到，装机即用不用手填
+CONF="$MODPATH/webroot/config.json"
 if [ ! -f "$CONF" ]; then
-  # API 地址先留占位，用户在 WebUI 设置里改；公钥占位同理
   cat > "$CONF" <<EOF
 {
-  "api_base": "https://account-hub.<你的子域>.workers.dev",
-  "public_key_hex": "",
-  "request_id": ""
+  "api_base": "https://account-hub.musy-hub.workers.dev",
+  "public_key_hex": "2d84b36e73ea12c4c53dba78e0dafe8a4552bae638e93ab6868e850cd7fbc5d4"
 }
 EOF
-  ui_print "- 已生成默认配置 config.json"
+  chmod 0644 "$CONF" 2>/dev/null
+  ui_print "- 已写入预置配置（API 地址 + 验签公钥），装机即用"
 fi
 
 ui_print "- 安装完成。打开 KernelSU 管理器 → 模块 → Account Hub → WebUI"
-ui_print "- 首次使用：设置里填 API 地址，再输入邀请码领取账号"
+ui_print "- 首次使用：直接输入邀请码领取账号（配置已预置，可在设置里改）"

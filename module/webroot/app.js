@@ -169,9 +169,11 @@ async function pingStatus() {
   try {
     const r = await fetch(api + '/api/status');
     const j = await r.json();
-    el.textContent = j.success
-      ? `已连接 · 库存 ${j.inventory.available} · 可用邀请码 ${j.inventory.invites_unused}`
-      : '服务异常';
+    if (!j.success) { el.textContent = '服务异常'; return; }
+    const left = j.inventory.available;
+    const low = left <= 2;
+    el.textContent = `已连接 · 库存 ${left} · 可用邀请码 ${j.inventory.invites_unused}` + (low ? ' ⚠ 库存告急' : '');
+    el.classList.toggle('warn', low);
   } catch { el.textContent = '连接失败'; }
 }
 
@@ -228,7 +230,21 @@ $('invite-input').addEventListener('input', (e) => {
 });
 
 /* ---------------- 启动 ---------------- */
-(function init() {
+async function loadBundledConfig() {
+  if (loadCfg().api) return;
+  try {
+    const r = await fetch('config.json', { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    const api = String(j.api_base || j.api || '').trim();
+    const pubkey = String(j.public_key_hex || j.pubkey || '').trim();
+    if (!api && !pubkey) return;
+    saveCfg({ api, pubkey });
+  } catch { /* 无预置配置就留空，用户在设置里手填 */ }
+}
+
+(async function init() {
+  await loadBundledConfig();
   const c = loadCfg();
   $('cfg-api').value = c.api || '';
   $('cfg-pubkey').value = c.pubkey || '';
