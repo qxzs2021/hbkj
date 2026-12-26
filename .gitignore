@@ -1,2 +1,4 @@
 dist/
 *.zip
+pool-accounts.txt
+pool-*.txt
