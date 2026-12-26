@@ -164,7 +164,11 @@ export class AccountHubDO {
 
   /** 领取：幂等（request_id 复用返回原结果）、事务分配（账号绝不超发） */
   async claim(body) {
-    const code = String(body.invite_code || '').trim().toUpperCase().replace(/\s+/g, '');
+    const raw = String(body.invite_code || '').trim().toUpperCase().replace(/\s+/g, '');
+    const compact = raw.replace(/-/g, '');
+    const code = /^AH[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{8}$/.test(compact)
+      ? 'AH-' + compact.slice(2, 6) + '-' + compact.slice(6)
+      : raw;
     const request_id = String(body.request_id || '').trim();
     if (!code) return err('invalid_request', '邀请码不能为空');
     if (!/^[A-Za-z0-9-]{8,64}$/.test(request_id)) return err('invalid_request', 'request_id 不合法');
@@ -253,7 +257,11 @@ export class AccountHubDO {
    * body: { invite_code, device_id, request_id? }
    */
   async login(body) {
-    const code = String(body.invite_code || '').trim().toUpperCase().replace(/\s+/g, '');
+    const raw = String(body.invite_code || '').trim().toUpperCase().replace(/\s+/g, '');
+    const compact = raw.replace(/-/g, '');
+    const code = /^AH[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{8}$/.test(compact)
+      ? 'AH-' + compact.slice(2, 6) + '-' + compact.slice(6)
+      : raw;
     const device_id = String(body.device_id || '').trim();
     const request_id = String(body.request_id || '').trim() || ('login-' + crypto.randomUUID());
     if (!code) return err('invalid_request', '邀请码不能为空');
@@ -407,7 +415,11 @@ export class AccountHubDO {
   }
 
   async disableInvite(body) {
-    const code = String(body.invite_code || '').trim().toUpperCase().replace(/\s+/g, '');
+    const raw = String(body.invite_code || '').trim().toUpperCase().replace(/\s+/g, '');
+    const compact = raw.replace(/-/g, '');
+    const code = /^AH[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{8}$/.test(compact)
+      ? 'AH-' + compact.slice(2, 6) + '-' + compact.slice(6)
+      : raw;
     if (!code) return err('invalid_request', 'invite_code 不能为空');
     const hash = await sha256Hex(code);
     const r = this.q(`SELECT id, status FROM invites WHERE code_hash = ?`, hash);
