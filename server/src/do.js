@@ -9,7 +9,7 @@
 // DO 输入门保证同一时刻只有一个请求在跑，这段代码就是原子的。
 // ============================================================
 
-import { aesEncrypt, aesDecrypt, sha256Hex, signPayload, canonicalClaimString, b64, unb64 } from './crypto-util.js';
+import { aesEncrypt, aesDecrypt, sha256Hex, signPayload, canonicalClaimString, sealCredForDevice, accountAlias, b64, unb64 } from './crypto-util.js';
 import { backupToGithub } from './github-backup.js';
 import { decodeTokenPayload, verifyTokenSignature, TOKEN_TTL_MS } from './license.js';
 
@@ -132,7 +132,9 @@ export class AccountHubDO {
     const path = url.pathname;
     if (method === 'GET' && path === '/status') return this.statusInfo();
     if (method === 'POST' && path === '/claim') return this.claim(body);
-    if (method === 'GET' && path.startsWith('/claim/')) return this.restore(decodeURIComponent(path.slice('/claim/'.length)));
+    if ((method === 'GET' || method === 'POST') && path.startsWith('/claim/')) {
+      return this.restore(decodeURIComponent(path.slice('/claim/'.length)), body.device_pub);
+    }
     if (method === 'POST' && path === '/auth') return this.login(body);
     if (method === 'POST' && path === '/auth/refresh') return this.refresh(body);
     if (method === 'POST' && path === '/logout') return this.logout(body);
@@ -211,11 +213,11 @@ export class AccountHubDO {
     }
     // ===== 事务段结束（数据已落库；以下只是读内存 + 异步加解密签名）=====
 
-    return this.buildClaimResponse(row);
+    return this.buildClaimResponse(row, body.device_pub);
   }
 
   /** 网络中断恢复：按 request_id 查询已有领取结果 */
-  async restore(request_id) {
+  async restore(request_id, devicePub) {
     if (!/^[A-Za-z0-9-]{8,64}$/.test(request_id)) return err('invalid_request', 'request_id 不合法');
     const row = this.q(
       `SELECT c.claim_id, c.request_id, c.created_at, a.encrypted_data, i.code_hash AS invite_hash
@@ -226,17 +228,20 @@ export class AccountHubDO {
       request_id
     );
     if (!row.length) return err('not_found', '没有找到领取记录', 404);
-    return this.buildClaimResponse({ ...row[0], replay: true });
+    return this.buildClaimResponse({ ...row[0], replay: true }, devicePub);
   }
 
-  async buildClaimResponse(row) {
+  async buildClaimResponse(row, devicePub) {
     const cred = JSON.parse(await aesDecrypt(this.env.MASTER_KEY, row.encrypted_data));
+    let sealed;
+    try { sealed = await sealCredForDevice(cred, devicePub); }
+    catch { return err('missing_device_pub', '需要有效的设备公钥以加密下发凭据', 400); }
     const payload = {
       claim_id: row.claim_id,
       request_id: row.request_id,
       invite_hash: row.invite_hash,
-      username: cred.username,
-      password: cred.password,
+      cred_blob: sealed.cred_blob,
+      eph_pub: sealed.eph_pub,
       issued_at: row.created_at,
     };
     const signature = await signPayload(this.env.SIGN_PRIVATE_KEY, canonicalClaimString(payload));
@@ -247,7 +252,10 @@ export class AccountHubDO {
       request_id: payload.request_id,
       invite_hash: payload.invite_hash,
       issued_at: payload.issued_at,
-      account: { username: payload.username, password: payload.password },
+      alias: accountAlias(row.claim_id),
+      eph_pub: payload.eph_pub,
+      cred_blob: payload.cred_blob,
+      credential_encryption: 'ECDH-P256/AES-256-GCM',
       signature,
     };
   }
@@ -297,6 +305,9 @@ export class AccountHubDO {
     // ===== 事务段结束 =====
 
     const cred = JSON.parse(await aesDecrypt(this.env.MASTER_KEY, accRow[0].encrypted_data));
+    let sealed;
+    try { sealed = await sealCredForDevice(cred, body.device_pub); }
+    catch { return err('missing_device_pub', '需要有效的设备公钥以加密下发凭据', 400); }
     const payload = {
       v: 1, ch: invite_hash, aid: accountId, did: device_id,
       iat: now, exp: now + TOKEN_TTL_MS, jti: crypto.randomUUID(),
@@ -307,7 +318,7 @@ export class AccountHubDO {
     this.q(`INSERT INTO sessions (id, jti, invite_id, account_id, device_id, created_at, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
       sessionId, payload.jti, it.id, accountId, device_id || '', now, payload.exp);
 
-    const claimPayload = { claim_id: claimId, request_id, invite_hash, username: cred.username, password: cred.password, issued_at: now };
+    const claimPayload = { claim_id: claimId, request_id, invite_hash, cred_blob: sealed.cred_blob, eph_pub: sealed.eph_pub, issued_at: now };
     const signature = await signPayload(this.env.SIGN_PRIVATE_KEY, canonicalClaimString(claimPayload));
     return {
       success: true,
@@ -318,7 +329,10 @@ export class AccountHubDO {
       request_id,
       invite_hash,
       issued_at: now,
-      account: { username: cred.username, password: cred.password },
+      alias: accountAlias(claimId),
+      eph_pub: sealed.eph_pub,
+      cred_blob: sealed.cred_blob,
+      credential_encryption: 'ECDH-P256/AES-256-GCM',
       signature,
       first_use: !it.bound_account_id,
     };
@@ -352,7 +366,10 @@ export class AccountHubDO {
     const acc = this.q(`SELECT encrypted_data FROM accounts WHERE id = ?`, s.account_id);
     if (!acc.length) return err('invalid_request', '账号不存在');
     const cred = JSON.parse(await aesDecrypt(this.env.MASTER_KEY, acc[0].encrypted_data));
-    return { success: true, token: newToken, token_expires_at: newPayload.exp, token_ttl_ms: TOKEN_TTL_MS, account: { username: cred.username, password: cred.password } };
+    let sealed;
+    try { sealed = await sealCredForDevice(cred, body.device_pub); }
+    catch { return err('missing_device_pub', '需要有效的设备公钥以加密下发凭据', 400); }
+    return { success: true, token: newToken, token_expires_at: newPayload.exp, token_ttl_ms: TOKEN_TTL_MS, alias: accountAlias('CLM' + String(s.account_id).padStart(6, '0')), eph_pub: sealed.eph_pub, cred_blob: sealed.cred_blob, credential_encryption: 'ECDH-P256/AES-256-GCM' };
   }
 
   /** 吊销：该邀请码下当前令牌（或全部会话）失效，设备下一次刷新即被拒 */

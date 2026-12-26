@@ -66,11 +66,27 @@ async function verifyServerSig(env, resp) {
     claim_id: resp.claim_id,
     request_id: resp.request_id,
     invite_hash: resp.invite_hash,
-    username: resp.account.username,
-    password: resp.account.password,
+    cred_blob: resp.cred_blob,
+    eph_pub: resp.eph_pub,
     issued_at: resp.issued_at,
   });
   return verifySignature(env.PUBLIC_KEY_HEX, canonical, resp.signature);
+}
+
+const device = (() => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  return { pub: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), priv: privateKey };
+})();
+
+function openCred(resp) {
+  const prefix = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200', 'hex');
+  const ephPub = crypto.createPublicKey({ key: Buffer.concat([prefix, Buffer.from(resp.eph_pub, 'base64')]), format: 'der', type: 'spki' });
+  const shared = crypto.diffieHellman({ privateKey: device.priv, publicKey: ephPub });
+  const key = crypto.createHash('sha256').update(shared).digest();
+  const raw = Buffer.from(resp.cred_blob, 'base64');
+  const d = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12));
+  d.setAuthTag(raw.subarray(raw.length - 16));
+  return JSON.parse(Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]).toString('utf8'));
 }
 
 // ---------- 用例 ----------
@@ -116,21 +132,22 @@ console.log('== 4. 领取主流程 ==');
   const bad = await call(d, '/claim', { invite_code: 'AH-0000-0000', request_id: 'req-bad-0001' });
   check('错误邀请码 -> invalid_code', bad.success === false && bad.error === 'invalid_code', bad);
 
-  const c1 = await call(d, '/claim', { invite_code: global.invites[0], request_id: 'req-100000001' });
+  const c1 = await call(d, '/claim', { invite_code: global.invites[0], request_id: 'req-100000001', device_pub: device.pub });
   check('领取成功 + 返回 claim_id', c1.success === true && /^CLM\d{6}$/.test(c1.claim_id), c1);
-  check('返回的账号在库存里', ['account001','account002','account003','account004','account005','account006'].includes(c1.account.username), c1);
+  check('响应中不含明文账号密码', !JSON.stringify(c1).includes('account001') && !JSON.stringify(c1).includes('pw-001'), Object.keys(c1));
+  check('设备私钥解出的账号在库存里', ['account001','account002','account003','account004','account005','account006'].includes(openCred(c1).u), c1);
   check('服务端 Ed25519 签名可验证', (await verifyServerSig(env, c1)) === true);
 
-  const again = await call(d, '/claim', { invite_code: global.invites[0], request_id: 'req-100000002' });
+  const again = await call(d, '/claim', { invite_code: global.invites[0], request_id: 'req-100000002', device_pub: device.pub });
   check('同一邀请码再次领取 -> code_used', again.success === false && again.error === 'code_used', again);
 
-  const replay = await call(d, '/claim', { invite_code: global.invites[0], request_id: 'req-100000001' });
-  check('相同 request_id 幂等重放（同一 claim_id、同一账号）', replay.success === true && replay.claim_id === c1.claim_id && replay.account.username === c1.account.username && replay.replay === true, replay);
+  const replay = await call(d, '/claim', { invite_code: global.invites[0], request_id: 'req-100000001', device_pub: device.pub });
+  check('相同 request_id 幂等重放（同一 claim_id、同一密文）', replay.success === true && replay.claim_id === c1.claim_id && openCred(replay).u === openCred(c1).u && replay.replay === true, replay);
 
-  const restored = await call(d, '/claim/req-100000001');
-  check('断网恢复 GET /claim/{request_id}', restored.success === true && restored.claim_id === c1.claim_id, restored);
+  const restored = await call(d, '/claim/req-100000001', { device_pub: device.pub });
+  check('断网恢复 GET /claim/{request_id}', restored.success === true && restored.claim_id === c1.claim_id && openCred(restored).u === openCred(c1).u, restored);
 
-  const nf = await call(d, '/claim/req-unknown-x');
+  const nf = await call(d, '/claim/req-unknown-x', { device_pub: device.pub });
   check('未知 request_id -> not_found(404)', nf.success === false && nf.error === 'not_found' && nf.httpStatus === 404, nf);
 }
 
@@ -139,10 +156,10 @@ console.log('== 5. 并发领取不超发 ==');
   const r10 = await call(d, '/admin/import', { accounts: Array.from({ length: 10 }, (_, i) => ({ username: `bulk-${String(i).padStart(3, '0')}`, password: `bp-${i}` })) });
   const i10 = await call(d, '/admin/invites', { count: 10, ttl_hours: 1 });
   check('再导入 10 账号 + 10 邀请码', r10.imported === 10 && i10.codes.length === 10);
-  const rs = await Promise.all(i10.codes.map((code, i) => call(d, '/claim', { invite_code: code, request_id: `race-2026-${String(i).padStart(3, '0')}` })));
+  const rs = await Promise.all(i10.codes.map((code, i) => call(d, '/claim', { invite_code: code, request_id: `race-2026-${String(i).padStart(3, '0')}`, device_pub: device.pub })));
   const ok = rs.filter((x) => x.success);
   check('10 并发全部成功', ok.length === 10, rs.map((x) => x.error || 'ok'));
-  const names = new Set(ok.map((x) => x.account.username));
+  const names = new Set(ok.map((x) => openCred(x).u));
   check('分配到的账号互不重复（不超发）', names.size === 10, [...names]);
   check('每个响应签名都有效', (await Promise.all(ok.map((x) => verifyServerSig(env, x)))).every((v) => v === true));
 }
@@ -154,7 +171,7 @@ console.log('== 6. 清空库存 / 耗尽 / 过期 / 禁用 ==');
   let drained = 0;
   for (let i = 0; i < avail; i++) {
     const inv = await call(d, '/admin/invites', { count: 1, ttl_hours: 72 });
-    const r = await call(d, '/claim', { invite_code: inv.codes[0], request_id: `drain-2026-${String(i).padStart(3, '0')}` });
+    const r = await call(d, '/claim', { invite_code: inv.codes[0], request_id: `drain-2026-${String(i).padStart(3, '0')}`, device_pub: device.pub });
     if (!r.success) break;
     drained++;
   }
@@ -162,17 +179,17 @@ console.log('== 6. 清空库存 / 耗尽 / 过期 / 禁用 ==');
   check('清空后 available = 0', (await call(d, '/status')).inventory.available === 0);
 
   const dry = await call(d, '/admin/invites', { count: 1, ttl_hours: 72 });
-  const dryRes = await call(d, '/claim', { invite_code: dry.codes[0], request_id: 'req-dry-000001' });
+  const dryRes = await call(d, '/claim', { invite_code: dry.codes[0], request_id: 'req-dry-000001', device_pub: device.pub });
   check('库存为空 -> no_inventory', dryRes.success === false && dryRes.error === 'no_inventory', dryRes);
 
   const exp = await call(d, '/admin/invites', { count: 1, ttl_hours: 72 });
   d.q(`UPDATE invites SET expires_at = ? WHERE id = (SELECT MAX(id) FROM invites WHERE status = 'unused')`, Date.now() - 1000);
-  const expRes = await call(d, '/claim', { invite_code: exp.codes[0], request_id: 'req-exp-000001' });
+  const expRes = await call(d, '/claim', { invite_code: exp.codes[0], request_id: 'req-exp-000001', device_pub: device.pub });
   check('过期邀请码 -> code_expired', expRes.success === false && expRes.error === 'code_expired', expRes);
 
   const dis = await call(d, '/admin/invites', { count: 1, ttl_hours: 72 });
   await call(d, '/admin/disable-invite', { invite_code: dis.codes[0] });
-  const disRes = await call(d, '/claim', { invite_code: dis.codes[0], request_id: 'req-dis-000001' });
+  const disRes = await call(d, '/claim', { invite_code: dis.codes[0], request_id: 'req-dis-000001', device_pub: device.pub });
   check('禁用邀请码 -> code_disabled', disRes.success === false && disRes.error === 'code_disabled', disRes);
 }
 

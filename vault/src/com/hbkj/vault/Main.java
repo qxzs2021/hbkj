@@ -10,13 +10,22 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 import javax.crypto.Cipher;
+import javax.crypto.KeyAgreement;
 import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -30,10 +39,14 @@ import javax.crypto.spec.SecretKeySpec;
  *   2) 状态保险库 vault.dat：由每设备随机主密钥 Kd 派生的 Kv（HMAC-SHA256）做 AES-256-GCM。
  *      Kd 用 guardKey 包裹后存在 key.enc；guardKey = SHA-256(种子 || device.id)。
  *   3) 账号凭据只存在于 vault.dat 密文中；自动登录时由 creds 子命令解密到内存。
+ *   4) 服务端下发凭据使用设备 P-256 公钥端到端加密（ECDH → SHA-256 → AES-GCM），
+ *      WebUI / shell 参数 / 状态输出全程不接触明文账号密码；界面只显示代称 alias。
  *
  * 子命令：
  *   selftest
  *   device-id
+ *   pubkey                     设备 P-256 公钥（SPKI base64）
+ *   state-seal <token> <expMs> <ephPubB64> <credBlobB64> <inviteHash> <claimId> <alias>
  *   state-put <b64明文>        state-load        status        creds
  *   state-set-session <token> <expMs>             state-clear
  *   runtime-unseal <rt.enc> <outDir>
@@ -43,6 +56,7 @@ public class Main {
     static final String KEY_FILE = STATE_DIR + "/key.enc";
     static final String DEV_FILE = STATE_DIR + "/device.id";
     static final String VAULT_FILE = STATE_DIR + "/vault.dat";
+    static final String DEVICE_KEY_FILE = STATE_DIR + "/device.key";
 
     static final String GUARD_SEED = "Hbk7!vAu1t#2026@Guard$Seed%9xQ2mZ";
     static final String RT_SEED_A = "hBk9";
@@ -57,6 +71,8 @@ public class Main {
             switch (args[0]) {
                 case "selftest": cmdSelftest(); break;
                 case "device-id": cmdDeviceId(); break;
+                case "pubkey": cmdPubkey(); break;
+                case "state-seal": cmdStateSeal(args[1], args[2], args[3], args[4], args[5], args[6], args[7]); break;
                 case "state-put": cmdStatePut(args[1]); break;
                 case "state-load": cmdStateLoad(); break;
                 case "state-set-session": cmdStateSetSession(args[1], Long.parseLong(args[2])); break;
@@ -196,6 +212,69 @@ public class Main {
         return hmacSha256(kd, "hbkj-vault-v1".getBytes(StandardCharsets.UTF_8));
     }
 
+    private static final byte[] P256_SPKI_PREFIX = new byte[] {
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x08, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00
+    };
+
+    /** 设备 ECDH P-256 密钥对，私钥加密存 device.key（guardKey 包裹，600） */
+    static KeyPair deviceKeyPair() throws Exception {
+        ensureStateDir();
+        File f = new File(DEVICE_KEY_FILE);
+        String text;
+        if (f.exists() && f.length() > 0) {
+            text = new String(aesGcmDecrypt(guardKey(), b64d(new String(readFile(DEVICE_KEY_FILE), StandardCharsets.UTF_8).trim())), StandardCharsets.UTF_8);
+        } else {
+            KeyPairGenerator g = KeyPairGenerator.getInstance("EC");
+            g.initialize(new ECGenParameterSpec("secp256r1"), RNG);
+            KeyPair kp = g.generateKeyPair();
+            text = b64e(kp.getPrivate().getEncoded()) + "|" + b64e(kp.getPublic().getEncoded());
+            writeFile(DEVICE_KEY_FILE, b64e(aesGcmEncrypt(guardKey(), text.getBytes(StandardCharsets.UTF_8))).getBytes(StandardCharsets.UTF_8), 600);
+        }
+        String[] parts = text.split("\\|");
+        if (parts.length != 2) throw new Exception("device-key-broken");
+        KeyFactory kf = KeyFactory.getInstance("EC");
+        PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(b64d(parts[0])));
+        PublicKey pub = kf.generatePublic(new X509EncodedKeySpec(b64d(parts[1])));
+        return new KeyPair(pub, priv);
+    }
+
+    static void cmdPubkey() throws Exception {
+        System.out.println("pub=" + b64e(deviceKeyPair().getPublic().getEncoded()));
+    }
+
+    /** 接收服务端用设备公钥加密的 ECDH 密文，在内存里解开并存进 vault.dat */
+    static void cmdStateSeal(String token, String expStr, String ephPubB64, String credBlobB64,
+                             String inviteHash, String claimId, String alias) throws Exception {
+        ensureStateDir();
+        byte[] ephRaw = b64d(ephPubB64.trim());
+        if (ephRaw.length != 65 || ephRaw[0] != 4) throw new Exception("bad-eph-pub");
+        byte[] ephDer = new byte[P256_SPKI_PREFIX.length + ephRaw.length];
+        System.arraycopy(P256_SPKI_PREFIX, 0, ephDer, 0, P256_SPKI_PREFIX.length);
+        System.arraycopy(ephRaw, 0, ephDer, P256_SPKI_PREFIX.length, ephRaw.length);
+        PublicKey ephPub = KeyFactory.getInstance("EC").generatePublic(new X509EncodedKeySpec(ephDer));
+        KeyAgreement ka = KeyAgreement.getInstance("ECDH");
+        ka.init(deviceKeyPair().getPrivate());
+        ka.doPhase(ephPub, true);
+        byte[] aesKey = sha256(ka.generateSecret());
+        byte[] credJson = aesGcmDecrypt(aesKey, b64d(credBlobB64.trim()));
+        org.json.JSONObject cred = new org.json.JSONObject(new String(credJson, StandardCharsets.UTF_8));
+        org.json.JSONObject acc = new org.json.JSONObject();
+        acc.put("username", cred.optString("u", ""));
+        acc.put("password", cred.optString("p", ""));
+        org.json.JSONObject state = new org.json.JSONObject();
+        state.put("authorized", true);
+        state.put("token", token);
+        state.put("expiresAt", Long.parseLong(expStr));
+        state.put("alias", alias);
+        state.put("account", acc);
+        state.put("invite_hash", inviteHash);
+        state.put("claim_id", claimId);
+        byte[] vk = kvKey(loadOrCreateKd());
+        writeFile(VAULT_FILE, aesGcmEncrypt(vk, state.toString().getBytes(StandardCharsets.UTF_8)), 600);
+        System.out.println("res=ok");
+    }
+
     static byte[] runtimeKey() throws Exception {
         String seed = RT_SEED_A + RT_SEED_B + RT_SEED_C;
         return sha256(("hbkj-rt|" + seed).getBytes(StandardCharsets.UTF_8));
@@ -231,8 +310,15 @@ public class Main {
     }
 
     static void cmdStateLoad() throws Exception {
-        byte[] vk = kvKey(loadOrCreateKd());
-        System.out.print(new String(aesGcmDecrypt(vk, readFile(VAULT_FILE)), StandardCharsets.UTF_8));
+        org.json.JSONObject o = new org.json.JSONObject(loadStateText());
+        org.json.JSONObject safe = new org.json.JSONObject();
+        safe.put("authorized", o.optBoolean("authorized", false));
+        safe.put("expiresAt", o.optLong("expiresAt", 0));
+        safe.put("alias", o.optString("alias", "校园网账号"));
+        safe.put("token", o.optString("token", ""));
+        safe.put("claim_id", o.optString("claim_id", ""));
+        safe.put("invite_hash", o.optString("invite_hash", ""));
+        System.out.print(safe.toString());
     }
 
     static void cmdStateSetSession(String token, long exp) throws Exception {
@@ -260,26 +346,24 @@ public class Main {
         ensureStateDir();
         boolean vaultExists = new File(VAULT_FILE).exists();
         boolean auth = false, expired = false;
-        String user = "", token = "";
+        String alias = "校园网账号";
         long exp = 0;
         if (vaultExists) {
             try {
                 org.json.JSONObject o = new org.json.JSONObject(loadStateText());
                 auth = o.optBoolean("authorized", false);
                 exp = o.optLong("expiresAt", 0);
-                token = o.optString("token", "");
-                org.json.JSONObject a = o.optJSONObject("account");
-                if (a != null) user = a.optString("username", "");
+                String a = o.optString("alias", "");
+                if (a.length() > 0) alias = a;
                 if (auth && exp > 0 && exp <= System.currentTimeMillis()) expired = true;
             } catch (Throwable ignore) {}
         }
         System.out.println("authorized=" + ((auth && !expired) ? "1" : "0"));
         System.out.println("expired=" + (expired ? "1" : "0"));
-        System.out.println("account=" + user);
+        System.out.println("account=" + alias);
         System.out.println("device=" + new String(deviceId(true), StandardCharsets.UTF_8));
         System.out.println("vault=" + (vaultExists ? "1" : "0"));
         System.out.println("exp=" + exp);
-        if (token.length() > 0) System.out.println("token=" + token);
     }
 
     /** 自动登录用：仅当授权有效且未过期时输出 base64 编码的账号密码（只到标准输出，不落盘） */

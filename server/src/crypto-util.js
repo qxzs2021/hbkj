@@ -86,7 +86,49 @@ export async function verifySignature(pubRawHex, canonical, sigB64) {
   return crypto.subtle.verify({ name: 'Ed25519' }, key, unb64(sigB64), enc.encode(canonical));
 }
 
-/** 领取结果的规范化签名字符串（服务端与客户端各拼一遍，必须完全一致） */
+/** 领取结果的规范化签名字符串（v2：签密文，响应中绝不出现明文账号密码） */
 export function canonicalClaimString(p) {
+  if (p.cred_blob !== undefined) {
+    return ['v2', p.claim_id, p.request_id, p.invite_hash, p.cred_blob, p.eph_pub, String(p.issued_at)].join('|');
+  }
   return ['v1', p.claim_id, p.request_id, p.invite_hash, p.username, p.password, String(p.issued_at)].join('|');
+}
+
+/** 校验设备 P-256 公钥（base64 的未压缩 65 字节点 0x04||X||Y） */
+export function validDevicePub(s) {
+  if (typeof s !== 'string' || s.length > 256) return false;
+  try {
+    const raw = unb64(s);
+    if (raw.length === 91 && hex(raw.slice(0, 26)) === '3059301306072a8648ce3d020106082a8648ce3d030107034200') return raw[26] === 4;
+    return raw.length === 65 && raw[0] === 4;
+  } catch { return false; }
+}
+
+/**
+ * 用设备 P-256 公钥把账号密码端到端加密：
+ *   ECDH(P-256) → SHA-256(shared) → AES-256-GCM({"u":...,"p":...})
+ * 返回 { eph_pub, cred_blob }（均为 base64）；响应全程不含明文凭据。
+ */
+export async function sealCredForDevice(cred, devicePubB64) {
+  if (!validDevicePub(devicePubB64)) throw new Error('invalid_device_pub');
+  let raw = unb64(devicePubB64);
+  if (raw.length === 91) raw = raw.slice(-65);
+  const pub = await crypto.subtle.importKey('raw', raw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: pub }, eph.privateKey, 256);
+  const aesRaw = await crypto.subtle.digest('SHA-256', bits);
+  const key = await crypto.subtle.importKey('raw', aesRaw, { name: 'AES-GCM' }, false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const pt = enc.encode(JSON.stringify({ u: String(cred.username || ''), p: String(cred.password || '') }));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt));
+  const blob = new Uint8Array(iv.length + ct.length);
+  blob.set(iv, 0);
+  blob.set(ct, iv.length);
+  return { eph_pub: b64(new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey))), cred_blob: b64(blob) };
+}
+
+/** 由 claim_id 生成不含真实账号的代称 */
+export function accountAlias(claimId) {
+  const n = String(claimId || '').replace(/^CLM0*/, '');
+  return '校园网账号 #' + (/^\d+$/.test(n) ? n : '已授权');
 }

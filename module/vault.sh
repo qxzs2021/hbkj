@@ -15,8 +15,10 @@
 # 子命令：
 #   init            自检 + 解封运行时（登录成功后调用）
 #   status          授权状态（不输出密码）
-#   state-get       解密后的 vault.dat
-#   state-put <b64> 写入并加密状态（明文 base64）
+#   pubkey          设备 P-256 公钥（服务端用它端到端加密凭据）
+#   state-get       脱敏后的授权元数据（不含账号密码）
+#   state-seal ...  解封服务端下发的密文凭据并写入加密保险库
+#   state-put <b64> 写入并加密状态（内部维护用）
 #   creds           自动登录用：输出 base64 的 u=/p=（仅内存）
 #   device-id       设备 ID
 #   seal-runtime    把目录打成 zip 并用模块密钥加密成 rt.enc
@@ -81,7 +83,13 @@ case "${1:-}" in
         unseal_runtime && echo "res=ok" || { echo "res=err"; echo "err=解封失败"; exit 1; }
         ;;
     status) jv status ;;
+    selftest) jv selftest ;;
+    pubkey) jv pubkey ;;
     state-get) jv state-load 2>/dev/null || echo "{}" ;;
+    state-seal)
+        ensure_dirs
+        jv state-seal "$2" "$3" "$4" "$5" "$6" "$7" "$8" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=凭据解封或写入失败"; exit 1; }
+        ;;
     state-put)
         ensure_dirs
         jv state-put "$2" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=写入失败"; exit 1; }

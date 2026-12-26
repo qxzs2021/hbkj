@@ -9,6 +9,7 @@
 
 import { AccountHubDO } from './do.js';
 export { AccountHubDO };
+import { validDevicePub } from './crypto-util.js';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -53,7 +54,9 @@ export default {
 
       if (p === '/api/claim' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        if (!body.invite_code || !body.request_id) return err('invalid_request', '需要 invite_code 与 request_id', 400);
+        if (!body.invite_code || !body.request_id || !validDevicePub(body.device_pub)) {
+          return err('invalid_request', '需要 invite_code、request_id 与有效的设备公钥 device_pub', 400);
+        }
         if (String(body.invite_code).length > 32 || String(body.request_id).length > 64) {
           return err('invalid_request', '参数超长', 400);
         }
@@ -61,20 +64,24 @@ export default {
       }
 
       const m = p.match(/^\/api\/claim\/([A-Za-z0-9-]+)$/);
-      if (m && request.method === 'GET') return json(await fwd('/claim/' + encodeURIComponent(m[1])));
-
-      // ===== 邀请码登录（模块 WebUI 使用）=====
+      if (m && request.method === 'GET') {
+        const body = await request.json().catch(() => ({}));
+        if (!validDevicePub(body.device_pub)) return err('invalid_request', '需要有效的设备公钥 device_pub', 400);
+        return json(await fwd('/claim/' + encodeURIComponent(m[1]), { device_pub: body.device_pub }));
+      }
 
       // ===== 邀请码登录（模块 WebUI 使用）=====
       if (p === '/api/auth' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        if (!body.invite_code || !body.device_id) return err('invalid_request', '需要 invite_code 与 device_id', 400);
+        if (!body.invite_code || !body.device_id || !validDevicePub(body.device_pub)) {
+          return err('invalid_request', '需要 invite_code、device_id 与有效的设备公钥 device_pub', 400);
+        }
         if (String(body.invite_code).length > 32 || String(body.device_id).length > 128) return err('invalid_request', '参数超长', 400);
         return json(await fwd('/auth', body));
       }
       if (p === '/api/auth/refresh' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        if (!body.token) return err('invalid_request', '需要 token', 400);
+        if (!body.token || !validDevicePub(body.device_pub)) return err('invalid_request', '需要 token 与有效的设备公钥 device_pub', 400);
         return json(await fwd('/auth/refresh', body));
       }
       if (p === '/api/logout' && request.method === 'POST') {

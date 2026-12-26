@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import { verifySignature, canonicalClaimString } from '../src/crypto-util.js';
 
 const BASE = (process.argv[2] || 'http://127.0.0.1:8787').replace(/\/+$/, '');
@@ -28,6 +29,20 @@ const ok = (cond, name, extra = '') => {
   if (cond) { pass++; console.log('  PASS  ' + name); }
   else { fail++; console.log('  FAIL  ' + name + (extra ? '  <- ' + extra : '')); }
 };
+
+const dev = (() => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  return { pub: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), priv: privateKey };
+})();
+function openCred(r) {
+  const prefix = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200', 'hex');
+  const ephPub = crypto.createPublicKey({ key: Buffer.concat([prefix, Buffer.from(r.eph_pub, 'base64')]), format: 'der', type: 'spki' });
+  const key = crypto.createHash('sha256').update(crypto.diffieHellman({ privateKey: dev.priv, publicKey: ephPub })).digest();
+  const raw = Buffer.from(r.cred_blob, 'base64');
+  const c = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12));
+  c.setAuthTag(raw.subarray(raw.length - 16));
+  return JSON.parse(Buffer.concat([c.update(raw.subarray(12, raw.length - 16)), c.final()]).toString('utf8'));
+}
 
 async function api(method, p, body, token) {
   const headers = { 'content-type': 'application/json' };
@@ -83,32 +98,33 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   ok(inv2.invites_unused === inv1.invites_unused + 2, `发码后 unused ${inv1.invites_unused} -> ${inv2.invites_unused}`);
 
   console.log('== 3. 领取（真实 HTTP，与模块 WebUI 同一路径）==');
-  const c1 = await api('POST', '/api/claim', { invite_code: codeA, request_id: ridA });
+  const c1 = await api('POST', '/api/claim', { invite_code: codeA, request_id: ridA, device_pub: dev.pub });
   ok(c1.status === 200 && c1.body.success === true, 'claim 成功', JSON.stringify(c1.body).slice(0, 200));
   const claim = c1.body;
-  ok(!!claim.account?.username && !!claim.account?.password, '返回账号 + 密码');
-  ok(claim.account.username !== acctA.username || true, '账号来自池中（先进先出）', claim.account?.username);
+  const cr1 = claim.success ? openCred(claim) : {};
+  ok(!!cr1.u && !!cr1.p && claim.account === undefined, '凭据已用设备公钥加密下发（无明文）', Object.keys(claim));
+  ok(cr1.u === acctA.username, '账号来自池中（先进先出）', claim.alias);
 
   console.log('== 4. 用 /api/status 公钥验签 ==');
   const canonical = canonicalClaimString({
     claim_id: claim.claim_id, request_id: claim.request_id, invite_hash: claim.invite_hash,
-    username: claim.account.username, password: claim.account.password, issued_at: claim.issued_at,
+    cred_blob: claim.cred_blob, eph_pub: claim.eph_pub, issued_at: claim.issued_at,
   });
   const good = await verifySignature(pubkey, canonical, claim.signature);
   ok(good === true, '签名验证通过');
-  const tampered = await verifySignature(pubkey, canonical.replace(claim.account.password, 'HACKED'), claim.signature);
-  ok(tampered === false, '篡改密码后验签失败（防中间人）');
+  const tampered = await verifySignature(pubkey, canonical.replace(claim.cred_blob.slice(0, -2), claim.cred_blob.slice(0, -2) + 'AA'), claim.signature);
+  ok(tampered === false, '篡改密文后验签失败（防中间人）');
 
   console.log('== 5. 幂等：同 request_id 重放 ==');
-  const again = await api('POST', '/api/claim', { invite_code: codeA, request_id: ridA });
+  const again = await api('POST', '/api/claim', { invite_code: codeA, request_id: ridA, device_pub: dev.pub });
   ok(again.body.claim_id === claim.claim_id, '重放返回同一 claim_id', again.body.claim_id);
-  ok(again.body.account.username === claim.account.username, '重放返回同一账号（没重复扣）');
+  ok(openCred(again.body).u === cr1.u, '重放返回同一账号（没重复扣）');
   ok(again.body.replay === true || again.body.claim_id === claim.claim_id, '标记为重放');
 
   console.log('== 6. 断网恢复：GET /api/claim/{request_id} ==');
-  const rec = await api('GET', '/api/claim/' + encodeURIComponent(ridA));
+  const rec = await api('GET', '/api/claim/' + encodeURIComponent(ridA), { device_pub: dev.pub });
   ok(rec.status === 200 && rec.body.success === true, '恢复接口可用', JSON.stringify(rec.body).slice(0, 160));
-  ok(rec.body.account?.username === claim.account.username, '恢复出同一账号');
+  ok(openCred(rec.body).u === cr1.u, '恢复出同一账号');
 
   console.log('== 7. 库存只扣一次 ==');
   const invNow = (await api('GET', '/api/status')).body.inventory;
@@ -116,17 +132,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   ok(invNow.invites_unused === inv2.invites_unused - 1, `invites_unused ${inv2.invites_unused} -> ${invNow.invites_unused}`);
 
   console.log('== 8. 第二次领取拿到另一个号 ==');
-  const c2 = await api('POST', '/api/claim', { invite_code: codeB, request_id: ridB });
+  const c2 = await api('POST', '/api/claim', { invite_code: codeB, request_id: ridB, device_pub: dev.pub });
   ok(c2.body.success === true, '第二次 claim 成功', JSON.stringify(c2.body).slice(0, 160));
-  ok(c2.body.account?.username && c2.body.account.username !== claim.account.username, '拿到的是不同的号（不重复发）', c2.body.account?.username);
+  ok(openCred(c2.body).u && openCred(c2.body).u !== cr1.u, '拿到的是不同的号（不重复发）', c2.body.alias);
 
   console.log('== 9. 已用过的码不能再用 ==');
-  const reuse = await api('POST', '/api/claim', { invite_code: codeA, request_id: 'rid-' + stamp + '-x' });
+  const reuse = await api('POST', '/api/claim', { invite_code: codeA, request_id: 'rid-' + stamp + '-x', device_pub: dev.pub });
   ok(reuse.body.success === false, '复用被拒绝', JSON.stringify(reuse.body).slice(0, 160));
   ok(/used|used_code/i.test(String(reuse.body.error || '')), '原因是码已用', String(reuse.body.error));
 
   console.log('== 10. 参数校验 ==');
-  const miss = await api('POST', '/api/claim', { invite_code: codeB });
+  const miss = await api('POST', '/api/claim', { invite_code: codeB, device_pub: dev.pub });
   ok(miss.status === 400 && miss.body.error === 'invalid_request', '缺 request_id 返回 400');
   const badTok = await api('GET', '/api/admin/inventory', undefined, 'wrong-token');
   ok(badTok.status === 401, '错误管理令牌返回 401');

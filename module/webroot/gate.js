@@ -1,6 +1,6 @@
 /* Account Hub 登录门
- *  - 模块无邀请码时只显示登录框；登录成功并写入本地加密保险库后才解锁运行时
- *  - 凭据只进 vault.dat（AES-256-GCM），页面不保存密码
+ *  - 服务端用设备 P-256 公钥把账号密码端到端加密后下发，页面全程接触不到明文凭据
+ *  - 凭据只进 vault.dat（AES-256-GCM），界面只显示账号代称
  *  - 登录令牌到期前自动续签；退出登录立即清除本机授权
  */
 'use strict';
@@ -8,6 +8,7 @@ const $ = (id) => document.getElementById(id);
 const LS_KEY = 'ah.gate.token';
 
 let deviceId = '';
+let devicePub = '';
 
 function ksuExec(cmd) {
   return new Promise((resolve) => {
@@ -28,18 +29,6 @@ function ksuExec(cmd) {
 }
 
 function shQuote(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
-function b64utf8(str) {
-  const bytes = new TextEncoder().encode(str);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
-}
-function b64decodeText(b64) {
-  const bin = atob(String(b64 || '').replace(/\s+/g, ''));
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
-}
 function toast(msg) {
   const t = $('toast'); t.textContent = msg; t.style.display = 'block';
   setTimeout(() => { t.style.display = 'none'; }, 2200);
@@ -62,6 +51,9 @@ async function initDevice() {
   const out = await vault('device-id');
   const m = out.match(/device_id=([0-9a-f-]{36})/);
   if (m) deviceId = m[1];
+  const pub = await vault('pubkey');
+  const pm = pub.match(/^pub=([A-Za-z0-9+/=]+)/m);
+  if (pm) devicePub = pm[1].trim();
   return deviceId;
 }
 
@@ -81,7 +73,7 @@ function showGate(msg) {
 function showHome(st) {
   $('gate').style.display = 'none';
   $('home').style.display = '';
-  $('accUser').textContent = st.account || '已授权';
+  $('accUser').textContent = st.account || st.alias || '校园网账号';
   $('accState').textContent = '已登录 · 凭据已加密保存';
 }
 
@@ -95,13 +87,14 @@ async function login() {
   const code = 'AH-' + m[1].slice(0, 4) + '-' + m[1].slice(4);
   if (!deviceId) await initDevice();
   if (!deviceId) { showGate('无法读取设备标识（请从 KernelSU 管理器打开）'); return; }
+  if (!devicePub) { showGate('无法读取设备加密公钥（请从 KernelSU 管理器打开）'); return; }
   const btn = $('btnLogin'); btn.disabled = true; btn.textContent = '登录中…';
   try {
     const cfg = await loadConfig();
     const api = String(cfg.api_base || '').replace(/\/+$/, '');
     const resp = await fetch(api + '/api/auth', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ invite_code: code, device_id: deviceId }),
+      body: JSON.stringify({ invite_code: code, device_id: deviceId, device_pub: devicePub }),
     });
     const j = await resp.json();
     if (!j.success) {
@@ -112,16 +105,15 @@ async function login() {
     // 校验服务端签名（防中间人）
     const ok = await verifyClaim(j, cfg.public_key_hex);
     if (ok === false) { showGate('签名验证失败，响应可能被篡改'); return; }
-    // 写入加密保险库（一次性命令，明文只经 base64 传入）
-    const state = { authorized: true, token: j.token, expiresAt: j.token_expires_at, account: { username: j.account.username, password: j.account.password }, invite_hash: j.invite_hash, claim_id: j.claim_id };
-    const out = await vault('state-put ' + shQuote(b64utf8(JSON.stringify(state))));
+    // 只向保险库传递密文，由设备内核用私钥解开后加密落盘
+    const args = [j.token, j.token_expires_at, j.eph_pub, j.cred_blob, j.invite_hash, j.claim_id, j.alias || '校园网账号'].map(shQuote).join(' ');
+    const out = await vault('state-seal ' + args);
     if (out.indexOf('res=ok') < 0) { showGate('写入本地加密保险库失败'); return; }
-    localStorage.setItem(LS_KEY, JSON.stringify({ token: j.token, exp: j.token_expires_at }));
     // 解封运行时（登录后才存在）
     await vault('init');
     $('invite').value = '';
-    showHome({ account: j.account.username });
-    toast('登录成功，账号已加密保存');
+    showHome({ alias: j.alias || '校园网账号' });
+    toast('登录成功，账号与密码已端到端加密保存');
   } catch (e) {
     showGate('网络或系统错误：' + String(e && e.message || e));
   } finally {
@@ -131,7 +123,7 @@ async function login() {
 
 async function verifyClaim(j, pubkeyHex) {
   if (!pubkeyHex || pubkeyHex.length !== 64) return null;
-  const canonical = ['v1', j.claim_id, j.request_id, j.invite_hash, j.account.username, j.account.password, j.issued_at].join('|');
+  const canonical = ['v2', j.claim_id, j.request_id, j.invite_hash, j.cred_blob, j.eph_pub, String(j.issued_at)].join('|');
   const keyBytes = new Uint8Array(pubkeyHex.length / 2);
   for (let i = 0; i < keyBytes.length; i++) keyBytes[i] = parseInt(pubkeyHex.substr(i * 2, 2), 16);
   const spki = new Uint8Array(44);
@@ -147,19 +139,18 @@ async function verifyClaim(j, pubkeyHex) {
 async function refreshIfNeeded(st) {
   const now = Date.now();
   const exp = Number(st.exp || 0);
-  if (!st.token || !exp || exp - now > 48 * 3600 * 1000) return true;
+  const cur = JSON.parse((await vault('state-get')) || '{}');
+  if (!cur.token || !exp || exp - now > 48 * 3600 * 1000) return true;
   try {
     const cfg = await loadConfig();
     const api = String(cfg.api_base || '').replace(/\/+$/, '');
     const r = await fetch(api + '/api/auth/refresh', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ token: st.token, device_id: deviceId }),
+      body: JSON.stringify({ token: cur.token, device_id: deviceId, device_pub: devicePub }),
     });
     const j = await r.json();
     if (!j.success) return false;
-    const cur = JSON.parse(b64decodeText(await vault('state-get')) || '{}');
-    cur.token = j.token; cur.expiresAt = j.token_expires_at;
-    await vault('state-put ' + shQuote(b64utf8(JSON.stringify(cur))));
+    await vault('state-set-session ' + shQuote(j.token) + ' ' + shQuote(j.token_expires_at));
     return true;
   } catch { return true; } // 网络失败不阻断本地使用
 }
@@ -167,7 +158,7 @@ async function refreshIfNeeded(st) {
 async function logout() {
   try {
     // 先取令牌并在服务端吊销，再清本机
-    const dex = JSON.parse(b64decodeText(await vault('state-get')) || '{}');
+    const dex = JSON.parse((await vault('state-get')) || '{}');
     if (dex.token) {
       const cfg = await loadConfig();
       await fetch(String(cfg.api_base).replace(/\/+$/, '') + '/api/logout', {
@@ -177,7 +168,6 @@ async function logout() {
     }
   } catch (e) {}
   await vault('logout');
-  localStorage.removeItem(LS_KEY);
   showGate('已退出登录，本机授权与运行时已清除');
 }
 
@@ -200,7 +190,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (st.authorized === '1') {
     // 需要解锁运行时并校验令牌；过期则重新登录
     let alive = true;
-    if (st.token) {
+    if (Number(st.exp || 0) > 0) {
       const ok = await refreshIfNeeded(st);
       if (ok === false) alive = false;
     }
