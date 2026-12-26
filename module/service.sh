@@ -29,12 +29,12 @@ done
 
 # ---- 授权检查：未授权不解封、不启动 ----
 status=$(sh "$VAULT" status 2>/dev/null)
-echo "$status" | grep -q '^authorized=1$' || { log "未授权，跳过启动"; exit 0; }
+echo "$status" | grep -q '^authorized=1$' || { log "Not authorized, skipping startup"; exit 0; }
 
 # ---- 授权有效：解封运行时 ----
 sh "$VAULT" unseal >/dev/null 2>&1
 if [ ! -f "$RT/service.sh" ] || [ ! -f "$RT/drcom.sh" ]; then
-    log "运行时解封失败，跳过启动"
+    log "Runtime unseal failed, skipping startup"
     exit 0
 fi
 chmod 700 "$RT/drcom.sh" "$RT/service.sh" 2>/dev/null
@@ -46,7 +46,7 @@ for p in $(pgrep -f 'webroot/rt/service[.]sh' 2>/dev/null); do
     break
 done
 if [ "$running" = "1" ]; then
-    log "运行时看护已在运行"
+    log "Runtime supervisor already running"
     exit 0
 fi
 
@@ -61,7 +61,7 @@ if command -v setsid >/dev/null 2>&1; then
 else
     sh "$RT/service.sh" </dev/null >/dev/null 2>&1 &
 fi
-log "已解封运行时并拉起看护"
+log "Runtime unsealed and supervisor started"
 
 # ---- 免登录静默续期（每 6 小时一次，设备绑定，无需再次输入邀请码）----
 RLOOP=/data/adb/accounthub/renew-loop.pid

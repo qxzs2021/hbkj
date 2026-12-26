@@ -98,7 +98,7 @@ public class Main {
 
     static void usage() {
         System.out.println("res=err");
-        System.out.println("err=缺少子命令");
+        System.out.println("err=Missing command");
     }
 
     static void ensureStateDir() throws Exception {
@@ -325,7 +325,7 @@ public class Main {
         org.json.JSONObject safe = new org.json.JSONObject();
         safe.put("authorized", o.optBoolean("authorized", false));
         safe.put("expiresAt", o.optLong("expiresAt", 0));
-        safe.put("alias", o.optString("alias", "校园网账号"));
+        safe.put("alias", displayAlias(o.optString("alias", "")));
         safe.put("token", o.optString("token", ""));
         safe.put("claim_id", o.optString("claim_id", ""));
         safe.put("invite_hash", o.optString("invite_hash", ""));
@@ -357,7 +357,7 @@ public class Main {
         ensureStateDir();
         boolean vaultExists = new File(VAULT_FILE).exists();
         boolean auth = false, expired = false;
-        String alias = "校园网账号";
+        String alias = "Account #1";
         long exp = 0;
         if (vaultExists) {
             try {
@@ -365,7 +365,7 @@ public class Main {
                 auth = o.optBoolean("authorized", false);
                 exp = o.optLong("expiresAt", 0);
                 String a = o.optString("alias", "");
-                if (a.length() > 0) alias = a;
+                if (a.length() > 0) alias = displayAlias(a);
                 // 本地一次性验证长期有效；exp 仅表示服务端会话令牌是否到期（后台静默续签）
                 if (auth && exp > 0 && exp <= System.currentTimeMillis()) expired = true;
             } catch (Throwable ignore) {}
@@ -377,6 +377,11 @@ public class Main {
         System.out.println("device=" + new String(deviceId(true), StandardCharsets.UTF_8));
         System.out.println("vault=" + (vaultExists ? "1" : "0"));
         System.out.println("exp=" + exp);
+    }
+
+    static String displayAlias(String a) {
+        if (a == null || a.length() == 0 || "校园网账号".equals(a)) return "Account #1";
+        return a.replace("校园网账号", "Account").replace("校园网", "Campus");
     }
 
     /** 自动登录用：只校验本机一次性授权，凭据在加密保险库内长期有效（直到用户退出或管理员禁用） */
@@ -479,13 +484,13 @@ public class Main {
         ensureStateDir();
         if (!new File(VAULT_FILE).exists()) {
             System.out.println("res=err");
-            System.out.println("err=未授权");
+            System.out.println("err=Not authorized");
             return;
         }
         org.json.JSONObject st = new org.json.JSONObject(loadStateText());
         if (!st.optBoolean("authorized", false)) {
             System.out.println("res=err");
-            System.out.println("err=未授权");
+            System.out.println("err=Not authorized");
             return;
         }
         long exp = st.optLong("expiresAt", 0);
@@ -535,7 +540,7 @@ public class Main {
         }
         if (j == null || !j.optBoolean("success", false)) {
             System.out.println("res=err");
-            System.out.println("err=" + (j == null ? "网络不可达，本地授权仍然有效" : j.optString("error", "续期失败")));
+            System.out.println("err=" + (j == null ? "Network unreachable; local access stays valid" : j.optString("error", "Renewal failed")));
             return;
         }
         st.put("token", j.optString("token", ""));
@@ -547,7 +552,7 @@ public class Main {
             acc.put("password", cred.optString("p", ""));
             st.put("account", acc);
             if (j.has("claim_id")) st.put("claim_id", j.optString("claim_id"));
-            if (j.has("alias")) st.put("alias", j.optString("alias"));
+            if (j.has("alias")) st.put("alias", displayAlias(j.optString("alias")));
         }
         byte[] vk = kvKey(loadOrCreateKd());
         writeFile(VAULT_FILE, aesGcmEncrypt(vk, st.toString().getBytes(StandardCharsets.UTF_8)), 600);

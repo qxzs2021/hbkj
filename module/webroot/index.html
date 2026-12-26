@@ -1,36 +1,36 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>Account Hub · 邀请码登录</title>
+<title>HBKJ · Invite Sign-In</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main class="wrap">
   <img src="assets/logo.svg" alt="" class="logo">
-  <h1>Account Hub</h1>
-  <p class="sub">校园网账号 · 凭邀请码登录后使用</p>
+  <h1>HBKJ Net</h1>
+  <p class="sub">Campus network · Sign in with an invite code</p>
 
   <section class="card" id="gate">
-    <h2>邀请码登录</h2>
+    <h2>Invite sign-in</h2>
     <input id="invite" class="inp" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="AH-XXXX-XXXX" maxlength="16">
-    <button id="btnLogin" class="btn" type="button">登录</button>
+    <button id="btnLogin" class="btn" type="button">Sign in</button>
     <div id="err" class="err"></div>
-    <p class="hint">首次登录会绑定账号并下发到本机加密保存；同一邀请码可在多台设备登录。</p>
+    <p class="hint">First sign-in binds and encrypts credentials on this device. One code works on multiple devices.</p>
   </section>
 
   <section class="card" id="home" style="display:none">
-    <h2>已登录</h2>
-    <div class="row"><span class="k">账号</span><span class="v" id="accUser"></span></div>
-    <div class="row"><span class="k">状态</span><span class="v ok" id="accState"></span></div>
-    <button id="btnEnter" class="btn" type="button">进入校园网面板</button>
-    <button id="btnLogout" class="btn ghost" type="button">退出登录</button>
-    <p class="hint">凭据已在本机加密保存，自动登录时由守护进程解密使用。</p>
+    <h2>Signed in</h2>
+    <div class="row"><span class="k">Account</span><span class="v" id="accUser"></span></div>
+    <div class="row"><span class="k">Status</span><span class="v ok" id="accState"></span></div>
+    <button id="btnEnter" class="btn" type="button">Open network panel</button>
+    <button id="btnLogout" class="btn ghost" type="button">Sign out</button>
+    <p class="hint">Credentials are encrypted on device and decrypted by the daemon for auto-login.</p>
   </section>
 
-  <p class="foot">Account Hub · 邀请码授权</p>
+  <p class="foot">HBKJ · Invite access</p>
 </main>
 <div id="toast" class="toast"></div>
 <script src="gate.js"></script>

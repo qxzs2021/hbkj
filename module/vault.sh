@@ -1,5 +1,4 @@
-#!/system/bin/sh
-# ============================================================
+#!/system/bin/sh# ============================================================
 # Account Hub 保险库 - 模块侧入口（全部以 root 执行）
 #
 # 目录约定：
@@ -25,6 +24,7 @@
 #   unseal          解封运行时到 webroot/rt
 #   logout          清除本机授权与运行时（不联网）
 # ============================================================
+
 
 MOD="${AH_MOD:-/data/adb/modules/campus_auto_login}"
 STATE="/data/adb/accounthub"
@@ -53,7 +53,7 @@ is_authorized() {
 }
 
 unseal_runtime() {
-    [ -f "$MOD/webroot/rt.enc" ] || { echo "err=rt.enc 缺失"; return 1; }
+    [ -f "$MOD/webroot/rt.enc" ] || { echo "err=rt.enc missing"; return 1; }
     if [ -d "$RTPKG" ] && [ -f "$RTSTAMP" ] && [ -f "$RTPKG/index.html" ]; then
         src_t=$(stat -c %Y "$MOD/webroot/rt.enc" 2>/dev/null || echo 0)
         dst_t=$(stat -c %Y "$RTSTAMP" 2>/dev/null || echo 0)
@@ -72,15 +72,15 @@ unseal_runtime() {
 case "${1:-}" in
     init)
         ensure_dirs
-        jv selftest >/dev/null 2>&1 || { log "selftest 失败"; echo "res=err"; echo "err=自检失败"; exit 1; }
-        if ! is_authorized; then echo "res=err"; echo "err=未授权"; exit 1; fi
-        unseal_runtime || { log "运行时解封失败"; echo "res=err"; echo "err=运行时解封失败"; exit 1; }
-        log "初始化完成"
+        jv selftest >/dev/null 2>&1 || { log "selftest failed"; echo "res=err"; echo "err=Self-test failed"; exit 1; }
+        if ! is_authorized; then echo "res=err"; echo "err=Not authorized"; exit 1; fi
+        unseal_runtime || { log "Runtime unseal failed"; echo "res=err"; echo "err=Runtime unseal failed"; exit 1; }
+        log "Init complete"
         echo "res=ok"
         ;;
     unseal)
-        if ! is_authorized; then echo "res=err"; echo "err=未授权"; exit 1; fi
-        unseal_runtime && echo "res=ok" || { echo "res=err"; echo "err=解封失败"; exit 1; }
+        if ! is_authorized; then echo "res=err"; echo "err=Not authorized"; exit 1; fi
+        unseal_runtime && echo "res=ok" || { echo "res=err"; echo "err=Unseal failed"; exit 1; }
         ;;
     status) jv status ;;
     selftest) jv selftest ;;
@@ -89,16 +89,16 @@ case "${1:-}" in
     state-get) jv state-load 2>/dev/null || echo "{}" ;;
     state-set-session)
         ensure_dirs
-        jv state-set-session "$2" "$3" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=会话写入失败"; exit 1; }
+        jv state-set-session "$2" "$3" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=Session write failed"; exit 1; }
         ;;
     state-clear) jv state-clear ;;
     state-seal)
         ensure_dirs
-        jv state-seal "$2" "$3" "$4" "$5" "$6" "$7" "$8" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=凭据解封或写入失败"; exit 1; }
+        jv state-seal "$2" "$3" "$4" "$5" "$6" "$7" "$8" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=Credential unseal/write failed"; exit 1; }
         ;;
     state-put)
         ensure_dirs
-        jv state-put "$2" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=写入失败"; exit 1; }
+        jv state-put "$2" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=Write failed"; exit 1; }
         ;;
     creds) jv creds 2>/dev/null ;;
     device-id) jv device-id ;;
@@ -113,11 +113,11 @@ case "${1:-}" in
         for pid in $(pgrep -f 'campus_auto_login/service[.]sh' 2>/dev/null); do kill -9 "$pid" 2>/dev/null; done
         for pid in $(pgrep -f 'drcom[.]sh daemon' 2>/dev/null); do kill -9 "$pid" 2>/dev/null; done
         rm -f /data/local/tmp/drcom.lock /data/local/tmp/drcom.hb /data/local/tmp/drcom.svc
-        log "已退出授权并清除运行时"
+        log "Signed out; runtime cleared"
         echo "res=ok"
         ;;
     *)
         echo "res=err"
-        echo "err=未知子命令"
+        echo "err=Unknown command"
         ;;
 esac
