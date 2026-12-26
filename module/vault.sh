@@ -84,8 +84,14 @@ case "${1:-}" in
         ;;
     status) jv status ;;
     selftest) jv selftest ;;
+    renew) jv renew ;;
     pubkey) jv pubkey ;;
     state-get) jv state-load 2>/dev/null || echo "{}" ;;
+    state-set-session)
+        ensure_dirs
+        jv state-set-session "$2" "$3" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=会话写入失败"; exit 1; }
+        ;;
+    state-clear) jv state-clear ;;
     state-seal)
         ensure_dirs
         jv state-seal "$2" "$3" "$4" "$5" "$6" "$7" "$8" >/dev/null 2>&1 && echo "res=ok" || { echo "res=err"; echo "err=凭据解封或写入失败"; exit 1; }

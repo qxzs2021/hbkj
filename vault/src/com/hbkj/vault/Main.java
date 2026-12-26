@@ -2,8 +2,12 @@ package com.hbkj.vault;
 
 import android.util.Base64;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -49,6 +53,7 @@ import javax.crypto.spec.SecretKeySpec;
  *   state-seal <token> <expMs> <ephPubB64> <credBlobB64> <inviteHash> <claimId> <alias>
  *   state-put <b64明文>        state-load        status        creds
  *   state-set-session <token> <expMs>             state-clear
+ *   renew                       后台静默续期（刷新令牌；过期走设备绑定免登录）
  *   runtime-unseal <rt.enc> <outDir>
  */
 public class Main {
@@ -77,6 +82,7 @@ public class Main {
                 case "state-load": cmdStateLoad(); break;
                 case "state-set-session": cmdStateSetSession(args[1], Long.parseLong(args[2])); break;
                 case "state-clear": cmdStateClear(); break;
+                case "renew": cmdRenew(); break;
                 case "status": cmdStatus(); break;
                 case "creds": cmdCreds(); break;
                 case "runtime-unseal": cmdRuntimeUnseal(args[1], args[2]); break;
@@ -243,10 +249,8 @@ public class Main {
         System.out.println("pub=" + b64e(deviceKeyPair().getPublic().getEncoded()));
     }
 
-    /** 接收服务端用设备公钥加密的 ECDH 密文，在内存里解开并存进 vault.dat */
-    static void cmdStateSeal(String token, String expStr, String ephPubB64, String credBlobB64,
-                             String inviteHash, String claimId, String alias) throws Exception {
-        ensureStateDir();
+    /** 用设备私钥解开服务端下发的 ECDH 密文（仅内存，不打印） */
+    static org.json.JSONObject openSealedCred(String ephPubB64, String credBlobB64) throws Exception {
         byte[] ephRaw = b64d(ephPubB64.trim());
         if (ephRaw.length != 65 || ephRaw[0] != 4) throw new Exception("bad-eph-pub");
         byte[] ephDer = new byte[P256_SPKI_PREFIX.length + ephRaw.length];
@@ -258,7 +262,14 @@ public class Main {
         ka.doPhase(ephPub, true);
         byte[] aesKey = sha256(ka.generateSecret());
         byte[] credJson = aesGcmDecrypt(aesKey, b64d(credBlobB64.trim()));
-        org.json.JSONObject cred = new org.json.JSONObject(new String(credJson, StandardCharsets.UTF_8));
+        return new org.json.JSONObject(new String(credJson, StandardCharsets.UTF_8));
+    }
+
+    /** 接收服务端用设备公钥加密的 ECDH 密文，在内存里解开并存进 vault.dat */
+    static void cmdStateSeal(String token, String expStr, String ephPubB64, String credBlobB64,
+                             String inviteHash, String claimId, String alias) throws Exception {
+        ensureStateDir();
+        org.json.JSONObject cred = openSealedCred(ephPubB64, credBlobB64);
         org.json.JSONObject acc = new org.json.JSONObject();
         acc.put("username", cred.optString("u", ""));
         acc.put("password", cred.optString("p", ""));
@@ -355,26 +366,26 @@ public class Main {
                 exp = o.optLong("expiresAt", 0);
                 String a = o.optString("alias", "");
                 if (a.length() > 0) alias = a;
+                // 本地一次性验证长期有效；exp 仅表示服务端会话令牌是否到期（后台静默续签）
                 if (auth && exp > 0 && exp <= System.currentTimeMillis()) expired = true;
             } catch (Throwable ignore) {}
         }
-        System.out.println("authorized=" + ((auth && !expired) ? "1" : "0"));
+        System.out.println("authorized=" + (auth ? "1" : "0"));
         System.out.println("expired=" + (expired ? "1" : "0"));
+        System.out.println("session=" + (!auth ? "none" : (expired ? "expired" : "valid")));
         System.out.println("account=" + alias);
         System.out.println("device=" + new String(deviceId(true), StandardCharsets.UTF_8));
         System.out.println("vault=" + (vaultExists ? "1" : "0"));
         System.out.println("exp=" + exp);
     }
 
-    /** 自动登录用：仅当授权有效且未过期时输出 base64 编码的账号密码（只到标准输出，不落盘） */
+    /** 自动登录用：只校验本机一次性授权，凭据在加密保险库内长期有效（直到用户退出或管理员禁用） */
     static void cmdCreds() throws Exception {
         String user = "", pass = "";
         try {
             org.json.JSONObject o = new org.json.JSONObject(loadStateText());
             boolean auth = o.optBoolean("authorized", false);
-            long exp = o.optLong("expiresAt", 0);
-            boolean expired = exp > 0 && exp <= System.currentTimeMillis();
-            if (auth && !expired) {
+            if (auth) {
                 org.json.JSONObject a = o.optJSONObject("account");
                 if (a != null) {
                     user = a.optString("username", "");
@@ -426,5 +437,122 @@ public class Main {
             System.out.println("res=ok");
             System.out.println("files=" + count);
         }
+    }
+
+    // ---------- 免登录静默续期 ----------
+    static String readConfigApi() throws Exception {
+        String cfgPath = "/data/adb/modules/campus_auto_login/webroot/config.json";
+        try {
+            org.json.JSONObject cfg = new org.json.JSONObject(new String(readFile(cfgPath), StandardCharsets.UTF_8));
+            String api = cfg.optString("api_base", "").trim();
+            if (api.length() > 0) return api.replaceAll("/+$", "");
+        } catch (Throwable ignore) {}
+        return "https://account-hub.musy-hub.workers.dev";
+    }
+
+    static org.json.JSONObject postJson(String urlStr, org.json.JSONObject body) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) { os.write(data); }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            return new org.json.JSONObject(sb.toString());
+        } catch (Throwable ignore) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** 后台静默续签：令牌还有效就 refresh，已过期则凭设备绑定走 /auth/silent，永不要求用户重新输入 */
+    static void cmdRenew() throws Exception {
+        ensureStateDir();
+        if (!new File(VAULT_FILE).exists()) {
+            System.out.println("res=err");
+            System.out.println("err=未授权");
+            return;
+        }
+        org.json.JSONObject st = new org.json.JSONObject(loadStateText());
+        if (!st.optBoolean("authorized", false)) {
+            System.out.println("res=err");
+            System.out.println("err=未授权");
+            return;
+        }
+        long exp = st.optLong("expiresAt", 0);
+        long now = System.currentTimeMillis();
+        if (exp - now > 48L * 3600 * 1000) {
+            System.out.println("res=ok");
+            System.out.println("action=skip");
+            return;
+        }
+        String api = readConfigApi();
+        String token = st.optString("token", "");
+        String inviteHash = st.optString("invite_hash", "");
+        String deviceId = new String(deviceId(true), StandardCharsets.UTF_8);
+        String pub = b64e(deviceKeyPair().getPublic().getEncoded());
+        org.json.JSONObject j = null;
+        if (token.length() > 0 && exp > now) {
+            org.json.JSONObject q = new org.json.JSONObject();
+            q.put("token", token);
+            q.put("device_id", deviceId);
+            q.put("device_pub", pub);
+            j = postJson(api + "/api/auth/refresh", q);
+        }
+        if (j == null || !j.optBoolean("success", false)) {
+            String e = j == null ? "" : j.optString("error", "");
+            if ("code_disabled".equals(e) || "code_expired".equals(e) || "invalid_code".equals(e)) {
+                cmdStateClear();
+                System.out.println("res=revoked");
+                System.out.println("err=" + e);
+                return;
+            }
+            if (inviteHash.length() > 0) {
+                org.json.JSONObject q = new org.json.JSONObject();
+                q.put("invite_hash", inviteHash);
+                q.put("device_id", deviceId);
+                q.put("device_pub", pub);
+                j = postJson(api + "/api/auth/silent", q);
+                if (j != null && !j.optBoolean("success", false)) {
+                    String e2 = j.optString("error", "");
+                    if ("code_disabled".equals(e2) || "code_expired".equals(e2) || "invalid_code".equals(e2)) {
+                        cmdStateClear();
+                        System.out.println("res=revoked");
+                        System.out.println("err=" + e2);
+                        return;
+                    }
+                }
+            }
+        }
+        if (j == null || !j.optBoolean("success", false)) {
+            System.out.println("res=err");
+            System.out.println("err=" + (j == null ? "网络不可达，本地授权仍然有效" : j.optString("error", "续期失败")));
+            return;
+        }
+        st.put("token", j.optString("token", ""));
+        st.put("expiresAt", j.optLong("token_expires_at", 0));
+        if (j.has("cred_blob") && j.has("eph_pub")) {
+            org.json.JSONObject cred = openSealedCred(j.optString("eph_pub"), j.optString("cred_blob"));
+            org.json.JSONObject acc = new org.json.JSONObject();
+            acc.put("username", cred.optString("u", ""));
+            acc.put("password", cred.optString("p", ""));
+            st.put("account", acc);
+            if (j.has("claim_id")) st.put("claim_id", j.optString("claim_id"));
+            if (j.has("alias")) st.put("alias", j.optString("alias"));
+        }
+        byte[] vk = kvKey(loadOrCreateKd());
+        writeFile(VAULT_FILE, aesGcmEncrypt(vk, st.toString().getBytes(StandardCharsets.UTF_8)), 600);
+        System.out.println("res=ok");
+        System.out.println("action=" + (j.optBoolean("silent", false) ? "silent" : "refresh"));
+        System.out.println("exp=" + st.optLong("expiresAt", 0));
     }
 }

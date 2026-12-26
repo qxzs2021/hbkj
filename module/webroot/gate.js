@@ -137,22 +137,10 @@ async function verifyClaim(j, pubkeyHex) {
 }
 
 async function refreshIfNeeded(st) {
-  const now = Date.now();
-  const exp = Number(st.exp || 0);
-  const cur = JSON.parse((await vault('state-get')) || '{}');
-  if (!cur.token || !exp || exp - now > 48 * 3600 * 1000) return true;
-  try {
-    const cfg = await loadConfig();
-    const api = String(cfg.api_base || '').replace(/\/+$/, '');
-    const r = await fetch(api + '/api/auth/refresh', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ token: cur.token, device_id: deviceId, device_pub: devicePub }),
-    });
-    const j = await r.json();
-    if (!j.success) return false;
-    await vault('state-set-session ' + shQuote(j.token) + ' ' + shQuote(j.token_expires_at));
-    return true;
-  } catch { return true; } // 网络失败不阻断本地使用
+  // 由加密内核统一续期：令牌有效则 refresh，已过期凭设备绑定 silent 重签；网络失败不阻断本地免登录
+  const out = await vault('renew');
+  if (out.indexOf('res=revoked') >= 0) return false;
+  return true;
 }
 
 async function logout() {

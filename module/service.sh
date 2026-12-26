@@ -62,4 +62,13 @@ else
     sh "$RT/service.sh" </dev/null >/dev/null 2>&1 &
 fi
 log "已解封运行时并拉起看护"
+
+# ---- 免登录静默续期（每 6 小时一次，设备绑定，无需再次输入邀请码）----
+RLOOP=/data/adb/accounthub/renew-loop.pid
+if [ -f "$RLOOP" ] && kill -0 "$(cat "$RLOOP" 2>/dev/null)" 2>/dev/null; then
+    :
+elif command -v setsid >/dev/null 2>&1; then
+    setsid sh -c 'while :; do sh "$1" renew >/dev/null 2>&1; sleep 21600; done' _ "$VAULT" </dev/null >/dev/null 2>&1 &
+    echo $! > "$RLOOP" 2>/dev/null
+fi
 exit 0

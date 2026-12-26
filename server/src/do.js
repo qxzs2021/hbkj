@@ -137,6 +137,7 @@ export class AccountHubDO {
     }
     if (method === 'POST' && path === '/auth') return this.login(body);
     if (method === 'POST' && path === '/auth/refresh') return this.refresh(body);
+    if (method === 'POST' && path === '/auth/silent') return this.silentAuth(body);
     if (method === 'POST' && path === '/logout') return this.logout(body);
     if (path.startsWith('/admin/')) {
       const sub = path.slice('/admin'.length);
@@ -370,6 +371,47 @@ export class AccountHubDO {
     try { sealed = await sealCredForDevice(cred, body.device_pub); }
     catch { return err('missing_device_pub', '需要有效的设备公钥以加密下发凭据', 400); }
     return { success: true, token: newToken, token_expires_at: newPayload.exp, token_ttl_ms: TOKEN_TTL_MS, alias: accountAlias('CLM' + String(s.account_id).padStart(6, '0')), eph_pub: sealed.eph_pub, cred_blob: sealed.cred_blob, credential_encryption: 'ECDH-P256/AES-256-GCM' };
+  }
+
+  /** 已验证设备的免登录续期：服务端仍按邀请码/设备绑定核验，离线过久也不必再次输入邀请码 */
+  async silentAuth(body) {
+    const invite_hash = String(body.invite_hash || '').trim();
+    const device_id = String(body.device_id || '').trim();
+    if (!/^[0-9a-f]{64}$/.test(invite_hash)) return err('invalid_request', 'invite_hash 不合法');
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(device_id)) return err('invalid_request', 'device_id 不合法');
+    const inv = this.q(`SELECT * FROM invites WHERE code_hash = ?`, invite_hash);
+    if (!inv.length) return err('invalid_code', '邀请码无效');
+    const it = inv[0];
+    if (it.status === 'disabled') return err('code_disabled', '邀请码已被禁用');
+    if (!it.bound_account_id) return err('not_bound', '尚未完成首次验证');
+    const bound = this.q(`SELECT id FROM sessions WHERE invite_id = ? AND device_id = ? LIMIT 1`, it.id, device_id);
+    if (!bound.length) return err('device_not_bound', '该设备未验证过此邀请码');
+
+    const acc = this.q(`SELECT encrypted_data FROM accounts WHERE id = ?`, it.bound_account_id);
+    if (!acc.length) return err('invalid_request', '账号不存在');
+    const cred = JSON.parse(await aesDecrypt(this.env.MASTER_KEY, acc[0].encrypted_data));
+    let sealed;
+    try { sealed = await sealCredForDevice(cred, body.device_pub); }
+    catch { return err('missing_device_pub', '需要有效的设备公钥以加密下发凭据', 400); }
+
+    const now = Date.now();
+    const claimId = it.claim_id || ('CLM' + String(it.bound_account_id).padStart(6, '0'));
+    const requestId = 'silent-' + crypto.randomUUID();
+    const payload = { v: 1, ch: invite_hash, aid: it.bound_account_id, did: device_id, iat: now, exp: now + TOKEN_TTL_MS, jti: crypto.randomUUID() };
+    const payloadB64 = b64urlStr(JSON.stringify(payload));
+    const sig = await signPayload(this.env.SIGN_PRIVATE_KEY, payloadB64);
+    const token = payloadB64 + '.' + b64urlBytes(unb64(sig));
+    this.q(`INSERT INTO sessions (jti, invite_id, account_id, device_id, created_at, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      payload.jti, it.id, it.bound_account_id, device_id, now, payload.exp);
+    const claimPayload = { claim_id: claimId, request_id: requestId, invite_hash, cred_blob: sealed.cred_blob, eph_pub: sealed.eph_pub, issued_at: now };
+    return {
+      success: true, silent: true,
+      token, token_expires_at: payload.exp, token_ttl_ms: TOKEN_TTL_MS,
+      claim_id: claimId, request_id: requestId, invite_hash, issued_at: now,
+      alias: accountAlias(claimId), eph_pub: sealed.eph_pub, cred_blob: sealed.cred_blob,
+      credential_encryption: 'ECDH-P256/AES-256-GCM',
+      signature: await signPayload(this.env.SIGN_PRIVATE_KEY, canonicalClaimString(claimPayload)),
+    };
   }
 
   /** 吊销：该邀请码下当前令牌（或全部会话）失效，设备下一次刷新即被拒 */

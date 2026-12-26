@@ -84,6 +84,13 @@ export default {
         if (!body.token || !validDevicePub(body.device_pub)) return err('invalid_request', '需要 token 与有效的设备公钥 device_pub', 400);
         return json(await fwd('/auth/refresh', body));
       }
+      if (p === '/api/auth/silent' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        if (!body.invite_hash || !body.device_id || !validDevicePub(body.device_pub)) {
+          return err('invalid_request', '需要 invite_hash、device_id 与有效的设备公钥 device_pub', 400);
+        }
+        return json(await fwd('/auth/silent', body));
+      }
       if (p === '/api/logout' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
         return json(await fwd('/logout', body));
