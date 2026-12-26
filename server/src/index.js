@@ -63,6 +63,25 @@ export default {
       const m = p.match(/^\/api\/claim\/([A-Za-z0-9-]+)$/);
       if (m && request.method === 'GET') return json(await fwd('/claim/' + encodeURIComponent(m[1])));
 
+      // ===== 邀请码登录（模块 WebUI 使用）=====
+
+      // ===== 邀请码登录（模块 WebUI 使用）=====
+      if (p === '/api/auth' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        if (!body.invite_code || !body.device_id) return err('invalid_request', '需要 invite_code 与 device_id', 400);
+        if (String(body.invite_code).length > 32 || String(body.device_id).length > 128) return err('invalid_request', '参数超长', 400);
+        return json(await fwd('/auth', body));
+      }
+      if (p === '/api/auth/refresh' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        if (!body.token) return err('invalid_request', '需要 token', 400);
+        return json(await fwd('/auth/refresh', body));
+      }
+      if (p === '/api/logout' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        return json(await fwd('/logout', body));
+      }
+
       if (p.startsWith('/api/admin/')) {
         const token = request.headers.get('x-admin-token') || '';
         if (!env.ADMIN_TOKEN || token !== env.ADMIN_TOKEN) return err('unauthorized', '管理员鉴权失败', 401);

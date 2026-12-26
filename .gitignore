@@ -2,3 +2,13 @@ dist/
 *.zip
 pool-accounts.txt
 pool-*.txt
+# 构建中间产物 / 明文来源（不入库）
+merged/
+module/run/
+vault/rt-stage/
+vault/rt-tiny/
+vault/build/
+vault/out/
+*.class
+node_modules/
+.dev.vars

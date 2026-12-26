@@ -1,6 +1,6 @@
-id=accounthub
-name=Account Hub
-version=v0.2.1
-versionCode=3
+id=campus_auto_login
+name=校园网一体模块（Dr.COM + Account Hub）
+version=v0.4.0
+versionCode=6
 author=qxzs2021
-description=账号分发中心：向已授权成员分发账号密码。安装后从通知栏或 KernelSU 管理器打开 WebUI。
+description=校园网账号授权模块：邀请码登录后远程下发账号，AES-256-GCM 加密保存在本机，自动登录时解密；核心运行时加密打包，未授权不可用。

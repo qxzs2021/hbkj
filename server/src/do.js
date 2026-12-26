@@ -9,8 +9,18 @@
 // DO 输入门保证同一时刻只有一个请求在跑，这段代码就是原子的。
 // ============================================================
 
-import { aesEncrypt, aesDecrypt, sha256Hex, signPayload, canonicalClaimString } from './crypto-util.js';
+import { aesEncrypt, aesDecrypt, sha256Hex, signPayload, canonicalClaimString, b64, unb64 } from './crypto-util.js';
 import { backupToGithub } from './github-backup.js';
+import { decodeTokenPayload, verifyTokenSignature, TOKEN_TTL_MS } from './license.js';
+
+function b64urlStr(s) {
+  return b64(new TextEncoder().encode(s)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlBytes(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
 
 const INVITE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'; // 去掉易混淆的 0/1/I/L/O
 
@@ -37,7 +47,26 @@ const SCHEMA = [
     account_id INTEGER NOT NULL,
     created_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    jti TEXT NOT NULL UNIQUE,
+    invite_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0
+  )`,
 ];
+
+// 兼容已存在的旧库：补充 invites 的绑定列（CREATE TABLE IF NOT EXISTS 不会改旧表）
+function ensureInviteColumns(dobj) {
+  const cols = dobj.q(`PRAGMA table_info(invites)`).map((c) => c.name);
+  const add = [];
+  if (!cols.includes('bound_account_id')) add.push(`ALTER TABLE invites ADD COLUMN bound_account_id INTEGER`);
+  if (!cols.includes('claim_id')) add.push(`ALTER TABLE invites ADD COLUMN claim_id TEXT`);
+  for (const sql of add) dobj.q(sql);
+}
 
 function err(error, message, httpStatus) {
   return { success: false, error, message, ...(httpStatus ? { httpStatus } : {}) };
@@ -74,6 +103,7 @@ export class AccountHubDO {
   ensureSchema() {
     if (this.ready) return;
     for (const s of SCHEMA) this.q(s);
+    ensureInviteColumns(this);
     this.ready = true;
   }
 
@@ -103,6 +133,9 @@ export class AccountHubDO {
     if (method === 'GET' && path === '/status') return this.statusInfo();
     if (method === 'POST' && path === '/claim') return this.claim(body);
     if (method === 'GET' && path.startsWith('/claim/')) return this.restore(decodeURIComponent(path.slice('/claim/'.length)));
+    if (method === 'POST' && path === '/auth') return this.login(body);
+    if (method === 'POST' && path === '/auth/refresh') return this.refresh(body);
+    if (method === 'POST' && path === '/logout') return this.logout(body);
     if (path.startsWith('/admin/')) {
       const sub = path.slice('/admin'.length);
       if (method === 'POST' && sub === '/import') return this.importAccounts(body);
@@ -213,6 +246,124 @@ export class AccountHubDO {
       account: { username: payload.username, password: payload.password },
       signature,
     };
+  }
+
+  /**
+   * 登录：邀请码 → 绑定/取回账号（同一码可多设备），签发 Ed25519 令牌。
+   * body: { invite_code, device_id, request_id? }
+   */
+  async login(body) {
+    const code = String(body.invite_code || '').trim().toUpperCase().replace(/\s+/g, '');
+    const device_id = String(body.device_id || '').trim();
+    const request_id = String(body.request_id || '').trim() || ('login-' + crypto.randomUUID());
+    if (!code) return err('invalid_request', '邀请码不能为空');
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(device_id)) return err('invalid_request', 'device_id 不合法');
+    if (!/^[A-Za-z0-9._:-]{8,128}$/.test(request_id)) return err('invalid_request', 'request_id 不合法');
+
+    const invite_hash = await sha256Hex(code);
+    const now = Date.now();
+
+    // ===== 同步事务段（无 await，DO 输入门保证原子）=====
+    let inv = this.q(`SELECT * FROM invites WHERE code_hash = ?`, invite_hash);
+    if (!inv.length) return err('invalid_code', '邀请码无效');
+    const it = inv[0];
+    if (it.status === 'disabled') return err('code_disabled', '邀请码已被禁用');
+    if (it.status === 'expired' || (it.expires_at && it.expires_at < now)) return err('code_expired', '邀请码已过期');
+
+    let accountId = it.bound_account_id;
+    if (!accountId) {
+      // 首次使用：分配一个可用账号并与该邀请码绑定
+      const acc = this.q(`SELECT id FROM accounts WHERE status = 'available' ORDER BY id LIMIT 1`);
+      if (!acc.length) return err('no_inventory', '暂无可用库存，请稍后再来');
+      accountId = acc[0].id;
+      this.q(`UPDATE accounts SET status = 'claimed', claimed_at = ? WHERE id = ?`, now, accountId);
+      this.q(`UPDATE invites SET status = 'used', used_at = ?, bound_account_id = ? WHERE id = ?`, now, accountId, it.id);
+    } else if (it.status === 'unused') {
+      this.q(`UPDATE invites SET status = 'used', used_at = ? WHERE id = ?`, now, it.id);
+    }
+    const accRow = this.q(`SELECT id, encrypted_data FROM accounts WHERE id = ?`, accountId);
+    if (!accRow.length) return err('invalid_request', '绑定账号不存在');
+    const claimId = it.claim_id || ('CLM' + String(this.q(`SELECT COALESCE(MAX(id), 0) + 1 AS n FROM claims`)[0].n).padStart(6, '0'));
+    if (!it.claim_id) this.q(`UPDATE invites SET claim_id = ? WHERE id = ?`, claimId, it.id);
+    const sessionId = this.q(`SELECT COALESCE(MAX(id), 0) + 1 AS n FROM sessions`)[0].n;
+    // ===== 事务段结束 =====
+
+    const cred = JSON.parse(await aesDecrypt(this.env.MASTER_KEY, accRow[0].encrypted_data));
+    const payload = {
+      v: 1, ch: invite_hash, aid: accountId, did: device_id,
+      iat: now, exp: now + TOKEN_TTL_MS, jti: crypto.randomUUID(),
+    };
+    const payloadB64 = b64urlStr(JSON.stringify(payload));
+    const sig = await signPayload(this.env.SIGN_PRIVATE_KEY, payloadB64);
+    const token = payloadB64 + '.' + b64urlBytes(unb64(sig));
+    this.q(`INSERT INTO sessions (id, jti, invite_id, account_id, device_id, created_at, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+      sessionId, payload.jti, it.id, accountId, device_id || '', now, payload.exp);
+
+    const claimPayload = { claim_id: claimId, request_id, invite_hash, username: cred.username, password: cred.password, issued_at: now };
+    const signature = await signPayload(this.env.SIGN_PRIVATE_KEY, canonicalClaimString(claimPayload));
+    return {
+      success: true,
+      token,
+      token_expires_at: payload.exp,
+      token_ttl_ms: TOKEN_TTL_MS,
+      claim_id: claimId,
+      request_id,
+      invite_hash,
+      issued_at: now,
+      account: { username: cred.username, password: cred.password },
+      signature,
+      first_use: !it.bound_account_id,
+    };
+  }
+
+  /** 续签令牌：旧令牌有效且会话未吊销、未过期 → 发新令牌 */
+  async refresh(body) {
+    const token = String(body.token || '').trim();
+    const device_id = String(body.device_id || '').trim();
+    if (!token) return err('invalid_request', '缺少 token');
+    const payload = decodeTokenPayload(token);
+    if (!payload) return err('invalid_token', '令牌无效');
+    const sigOk = await verifyTokenSignature(this.env, token, this.env.PUBLIC_KEY_HEX || '');
+    if (!sigOk) return err('invalid_token', '令牌签名无效');
+    const now = Date.now();
+    const row = this.q(`SELECT s.*, i.code_hash AS code_hash, i.bound_account_id AS bound_account_id FROM sessions s JOIN invites i ON i.id = s.invite_id WHERE s.jti = ?`, payload.jti);
+    if (!row.length) return err('invalid_token', '会话不存在');
+    const s = row[0];
+    if (s.revoked) return err('token_revoked', '会话已被吊销');
+    if (s.expires_at < now) return err('token_expired', '令牌已过期，请重新登录');
+    if (device_id && s.device_id && device_id !== s.device_id) return err('device_mismatch', '设备不匹配');
+
+    const newPayload = { v: 1, ch: payload.ch, aid: payload.aid, did: payload.did, iat: now, exp: now + TOKEN_TTL_MS, jti: crypto.randomUUID() };
+    const payloadB64 = b64urlStr(JSON.stringify(newPayload));
+    const sig = await signPayload(this.env.SIGN_PRIVATE_KEY, payloadB64);
+    const newToken = payloadB64 + '.' + b64urlBytes(unb64(sig));
+    this.q(`INSERT INTO sessions (jti, invite_id, account_id, device_id, created_at, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      newPayload.jti, s.invite_id, s.account_id, s.device_id || '', now, newPayload.exp);
+    this.q(`UPDATE sessions SET revoked = 1 WHERE id = ?`, s.id);
+
+    const acc = this.q(`SELECT encrypted_data FROM accounts WHERE id = ?`, s.account_id);
+    if (!acc.length) return err('invalid_request', '账号不存在');
+    const cred = JSON.parse(await aesDecrypt(this.env.MASTER_KEY, acc[0].encrypted_data));
+    return { success: true, token: newToken, token_expires_at: newPayload.exp, token_ttl_ms: TOKEN_TTL_MS, account: { username: cred.username, password: cred.password } };
+  }
+
+  /** 吊销：该邀请码下当前令牌（或全部会话）失效，设备下一次刷新即被拒 */
+  async logout(body) {
+    const token = String(body.token || '').trim();
+    const invite_code = String(body.invite_code || '').trim().toUpperCase();
+    if (token) {
+      const payload = decodeTokenPayload(token);
+      if (payload && payload.jti) this.q(`UPDATE sessions SET revoked = 1 WHERE jti = ?`, payload.jti);
+      return { success: true };
+    }
+    if (invite_code) {
+      const hash = await sha256Hex(invite_code);
+      const inv = this.q(`SELECT id FROM invites WHERE code_hash = ?`, hash);
+      if (!inv.length) return err('invalid_code', '邀请码不存在');
+      this.q(`UPDATE sessions SET revoked = 1 WHERE invite_id = ? AND revoked = 0`, inv[0].id);
+      return { success: true, revoked: 'all' };
+    }
+    return err('invalid_request', '需要 token 或 invite_code');
   }
 
   // ---------- 管理接口（边缘 Worker 已先做 x-admin-token 鉴权）----------
