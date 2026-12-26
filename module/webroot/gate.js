@@ -106,7 +106,7 @@ async function login() {
     const j = await resp.json();
     if (!j.success) {
       const map = { invalid_code: '邀请码无效', code_used: '邀请码已失效', code_expired: '邀请码已过期', code_disabled: '邀请码已被禁用', no_inventory: '暂无可用账号，请联系管理员' };
-      showGate(map[j.error] || ('登录失败：' + (j.message || j.error)));
+      showGate((map[j.error] || ('登录失败：' + (j.message || j.error))) + '（' + code + '）');
       return;
     }
     // 校验服务端签名（防中间人）
