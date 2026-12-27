@@ -1,0 +1,13 @@
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\Accounts.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\AndroidNet.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\B64.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\DrCom.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\Http$Req.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\Http$Resp.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\Http$SocketBinder.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\Http.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\Main.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\NetIf$1.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\NetIf$Info.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\NetIf.class
+C:\Users\musy\Documents\deepseek-harness\default-workspace\_repos\hbkj\vault\net-build\classes\com\drcom\net\SelfQuery.class
